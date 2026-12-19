@@ -89,3 +89,74 @@ export function addRsvpToAdventChannel(email: string): void {
     if (!sent.ok) console.error(`Couldn't DM ${slackId} about #advent: ${sent.error}`);
   })().catch((error) => console.error(`Couldn't add an RSVP to #advent: ${error}`));
 }
+
+export type ChannelInfo =
+  | { ok: true; name: string; isPrivate: boolean; isArchived: boolean; creator: string | null }
+  | { ok: false; error: string };
+
+/** A channel's name, whether it's private or archived, and who made it
+ *  (conversations.info, with channels:read: public channels need no
+ *  joining, and private ones the bot isn't in answer channel_not_found).
+ *  For the Slack bot missions' pre-ship checks. Rejects if Slack can't be
+ *  reached. */
+export async function channelInfo(channel: string): Promise<ChannelInfo> {
+  if (!SLACK_BOT_TOKEN) return { ok: false, error: 'not_configured' };
+  const body = await slack('conversations.info', { channel });
+  if (!body.ok) return { ok: false, error: body.error ?? 'unknown_error' };
+  const c = body.channel as { name?: string; is_private?: boolean; is_archived?: boolean; is_channel?: boolean; is_im?: boolean; is_mpim?: boolean; creator?: string };
+  return {
+    ok: true,
+    name: c.name ?? '',
+    isPrivate: Boolean(c.is_private || c.is_im || c.is_mpim),
+    isArchived: Boolean(c.is_archived),
+    creator: c.creator ?? null,
+  };
+}
+
+export type SlackUser = { id: string; isBot: boolean; name: string; appId: string | null; customPicture: boolean };
+
+// users.info answers, kept for a while: channels share members, and Slack
+// only says who's a bot one person at a time
+const userCache = ((globalThis as { __adventSlackUsers?: Map<string, { at: number; user: SlackUser | null }> }).__adventSlackUsers ??= new Map());
+const USER_CACHE_FOR = 30 * 60_000;
+
+/** Someone in the Slack (null if there's no such user, or they're
+ *  deactivated): whether they're a bot, which app, and whether their picture
+ *  is their own. A bot's own picture is the app icon uploaded for it; Slack's
+ *  default one is a gravatar of a stock avatar. Rejects if Slack refuses. */
+export async function slackUser(id: string): Promise<SlackUser | null> {
+  const hit = userCache.get(id);
+  if (hit && Date.now() - hit.at < USER_CACHE_FOR) return hit.user;
+  const body = await slack('users.info', { user: id });
+  if (!body.ok && body.error !== 'user_not_found') throw new Error(`users.info: ${body.error}`);
+  const u = body.user as
+    | { is_bot?: boolean; deleted?: boolean; name?: string; real_name?: string; profile?: { is_custom_image?: boolean; image_72?: string; real_name?: string; display_name?: string; api_app_id?: string } }
+    | undefined;
+  const user: SlackUser | null =
+    u && !u.deleted
+      ? {
+          id,
+          isBot: Boolean(u.is_bot),
+          name: u.profile?.display_name || u.profile?.real_name || u.real_name || u.name || id,
+          appId: u.profile?.api_app_id || null,
+          customPicture: u.profile?.is_custom_image === true || /^https:\/\/avatars\.slack-edge\.com\//.test(u.profile?.image_72 ?? ''),
+        }
+      : null;
+  userCache.set(id, { at: Date.now(), user });
+  if (userCache.size > 20_000) userCache.delete(userCache.keys().next().value!);
+  return user;
+}
+
+/** A public channel's member IDs (up to `max`); `complete` says whether that
+ *  was all of them. Rejects if Slack refuses. */
+export async function channelMembers(channel: string, max = 3000): Promise<{ members: string[]; complete: boolean }> {
+  const members: string[] = [];
+  let cursor = '';
+  do {
+    const body = await slack('conversations.members', { channel, limit: '1000', ...(cursor ? { cursor } : {}) });
+    if (!body.ok) throw new Error(`conversations.members: ${body.error}`);
+    members.push(...((body.members as string[]) ?? []));
+    cursor = String((body.response_metadata as { next_cursor?: string } | undefined)?.next_cursor ?? '');
+  } while (cursor && members.length < max);
+  return { members, complete: !cursor };
+}

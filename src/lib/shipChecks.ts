@@ -11,13 +11,18 @@
 // instead: one call for the file list (60 an hour for the whole server
 // without a token) and raw.githubusercontent.com for the README.
 import { GITHUB_TOKEN } from 'astro:env/server';
+import type { FeatureCheckResult } from '../db/schema';
+import { checkFeatures } from './featureChecker';
 import { gitAvailable, gitRepoFiles } from './gitRead';
+import { channelInfo, channelMembers, slackUser } from './slack';
 
-export type CheckStatus = 'pass' | 'warn' | 'fail';
+// pending: still being worked out (the Slack bot feature check), so the
+// page asks again in a few seconds
+export type CheckStatus = 'pass' | 'warn' | 'fail' | 'pending';
 export type ShipCheck = { key: string; label: string; status: CheckStatus; detail?: string };
 
-/** What stops a submission: a failing check. */
-export const blocking = (checks: ShipCheck[]) => checks.find((c) => c.status === 'fail') ?? null;
+/** What stops a submission: a failing check, or one that isn't done yet. */
+export const blocking = (checks: ShipCheck[]) => checks.find((c) => c.status === 'fail' || c.status === 'pending') ?? null;
 
 const UNREACHABLE = 'github_unreachable';
 
@@ -116,36 +121,47 @@ const check = (key: string, label: string, ok: boolean, detail: string, level: C
 const OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** The checks for a hardware mission's repo. */
-export async function hardwareChecks(owner: string, repo: string): Promise<ShipCheck[]> {
+/** The repo's files, or the failing check that says why we can't see them. */
+async function openRepo(owner: string, repo: string): Promise<{ ok: true; files: Extract<RepoFiles, { ok: true }> } | { ok: false; checks: ShipCheck[] }> {
   if (!OWNER.test(owner) || !REPO.test(repo) || repo === '.' || repo === '..') {
-    return [check('repo', 'Repository is public', false, "That doesn't look like a GitHub repo link (github.com/you/project).")];
+    return { ok: false, checks: [check('repo', 'Repository is public', false, "That doesn't look like a GitHub repo link (github.com/you/project).")] };
   }
   const files = await repoFiles(owner, repo);
-  if (!files.ok) {
-    if (files.status === 0) {
-      // with git (or a token), GitHub not answering isn't our rate limit, so
-      // it blocks like any failure; with neither, it's let through and
-      // reviewers check the repo
-      const strict = Boolean(GITHUB_TOKEN) || (await gitAvailable());
-      return [
-        {
-          key: UNREACHABLE,
-          label: 'Repository is public',
-          status: strict ? 'fail' : 'warn',
-          detail: "GitHub didn't answer, so we couldn't check your repo. Try again in a minute.",
-        },
-      ];
-    }
+  if (files.ok) return { ok: true, files };
+  return { ok: false, checks: await unreachable(files.status) };
+}
+
+/** The check for a repo we couldn't open (status: as RepoFiles has it). */
+async function unreachable(status: number): Promise<ShipCheck[]> {
+  if (status === 0) {
+    // with git (or a token), GitHub not answering isn't our rate limit, so
+    // it blocks like any failure; with neither, it's let through and
+    // reviewers check the repo
+    const strict = Boolean(GITHUB_TOKEN) || (await gitAvailable());
     return [
-      check(
-        'repo',
-        'Repository is public',
-        false,
-        files.status === 409 ? 'Your repo is empty. Upload your project folder to it.' : "We couldn't open your repo. Make sure the link is right and the repo is public.",
-      ),
+      {
+        key: UNREACHABLE,
+        label: 'Repository is public',
+        status: strict ? 'fail' : 'warn',
+        detail: "GitHub didn't answer, so we couldn't check your repo. Try again in a minute.",
+      },
     ];
   }
+  return [
+    check(
+      'repo',
+      'Repository is public',
+      false,
+      status === 409 ? 'Your repo is empty. Upload your project folder to it.' : "We couldn't open your repo. Make sure the link is right and the repo is public.",
+    ),
+  ];
+}
+
+/** The checks for a hardware mission's repo. */
+export async function hardwareChecks(owner: string, repo: string): Promise<ShipCheck[]> {
+  const opened = await openRepo(owner, repo);
+  if (!opened.ok) return opened.checks;
+  const { files } = opened;
 
   const blobs = files.tree.filter((f) => f.type === 'blob' && !/(^|\/)[^/]*-backups\//i.test(f.path));
   const paths = blobs.map((f) => f.path);
@@ -187,7 +203,184 @@ export async function hardwareChecks(owner: string, repo: string): Promise<ShipC
         ]
       : []),
     check('bom', 'Bill of materials (bom.csv)', paths.some((p) => BOM.test(p)), 'Add your bill of materials as a bom.csv: the JLCPCB export makes one.'),
-    check('gerbers', 'Gerbers', paths.some((p) => GERBERS.test(p)), 'Add your gerbers (a .zip of them is fine), so your board can be made.', 'warn'),
+    check('gerbers', 'Gerbers', paths.some((p) => GERBERS.test(p)), "Add your gerbers (a .zip of them is fine), so your board can be made. Already uploaded a .zip of them? Rename it to gerbers.zip so we can find it.", 'warn'),
     ...(readmeFile ? [check('readme_images', 'README has pictures', IMAGE.test(text), 'Show your schematic and PCB in your README.', 'warn')] : []),
   ];
+}
+
+// ---------------------------------------------------------------- Slack bot missions
+//
+// The guide builds a welcomer bot and asks for 2 extra features, a README
+// and the bot living in a public channel, whose link is the demo. So: the
+// repo opens and has a README; the channel is real, public, not archived
+// (and theirs, or it's a warning); and the feature checker (checker/, its
+// own sandboxed deployment running opencode) agrees the code does 2 things
+// beyond the welcome message they describe.
+
+/** The channel ID in a Slack channel link: hackclub.slack.com/archives/C...
+ *  (Copy link in Slack) or app.slack.com/client/T.../C... (the address bar) */
+export function slackChannelId(link: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(link.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || !/(^|\.)slack\.com$/.test(url.hostname)) return null;
+  const parts = url.pathname.split('/').filter(Boolean);
+  const id = parts[0] === 'archives' ? parts[1] : parts[0] === 'client' ? parts[2] : undefined;
+  return id && /^C[A-Z0-9]{6,14}$/.test(id) ? id : null;
+}
+
+export const MIN_FEATURES = 40;
+export const MAX_FEATURES = 1500;
+
+export type SlackBotInput = {
+  owner: string;
+  repo: string;
+  channel: string;     // the link they pasted
+  features: string;    // how they describe the extra features
+  botLink: string;     // which bot is theirs: its app's page, or its Slack profile
+  slackId: string;     // theirs, to tell if the channel is theirs
+  waitMs: number;      // how long to wait for the feature checker before "pending"
+};
+
+/** The checks for a Slack bot mission, and what the feature checker said
+ *  (null: it didn't get that far, or isn't set up). */
+export async function slackBotChecks(input: SlackBotInput): Promise<{ checks: ShipCheck[]; features: FeatureCheckResult | null }> {
+  const checks: ShipCheck[] = [];
+  let features: FeatureCheckResult | null = null;
+
+  // the repo, and the channel, at the same time
+  const [opened, channel] = await Promise.all([openRepo(input.owner, input.repo), channelChecks(input.channel, input.slackId, input.botLink)]);
+  let repoOk = false;
+  if (!opened.ok) checks.push(...opened.checks);
+  else {
+    const readmeFile = opened.files.tree.find((f) => f.type === 'blob' && !f.path.includes('/') && README.test(f.path));
+    checks.push(
+      check('repo', 'Repository is public', true, ''),
+      check('readme', 'Has a README', !!readmeFile, 'Add a README.md that says what your bot is, what it does, a link to your channel, and what you made it with.'),
+    );
+    repoOk = true;
+  }
+  checks.push(...channel);
+
+  // the features: described, then checked against the code
+  const label = 'Does 2 things beyond welcoming people';
+  const text = input.features.trim();
+  if (text.length < MIN_FEATURES) {
+    checks.push({ key: 'features', label, status: 'fail', detail: 'List what your bot does beyond welcoming people (at least 2 things) in the box above.' });
+  } else if (!repoOk) {
+    checks.push({ key: 'features', label, status: 'fail', detail: "We'll check your features once we can open your repo." });
+  } else {
+    const answer = await checkFeatures(input.owner, input.repo, text.slice(0, MAX_FEATURES), input.waitMs);
+    if (answer === 'pending') {
+      checks.push({ key: 'features', label, status: 'pending', detail: 'Reading your code... this takes about 20 seconds.' });
+    } else if (answer === null) {
+      // not set up: reviewers check by hand
+      checks.push({ key: 'features', label, status: 'warn', detail: "We can't check this automatically right now: reviewers will look for your 2 extra features." });
+    } else {
+      features = answer;
+      checks.push(
+        answer.status === 'pass'
+          ? { key: 'features', label, status: 'pass' }
+          : answer.status === 'fail'
+            ? { key: 'features', label, status: 'fail', detail: answer.reason }
+            : { key: 'features', label, status: 'warn', detail: `${answer.reason} You can still submit: reviewers will look for your 2 extra features.` },
+      );
+    }
+  }
+  return { checks, features };
+}
+
+async function channelChecks(link: string, slackId: string, botLink: string): Promise<ShipCheck[]> {
+  const label = 'Your Slack channel is public';
+  const id = slackChannelId(link);
+  if (!id) {
+    return [{ key: 'channel', label, status: 'fail', detail: 'Paste the link to the channel your bot is in: in Slack, right-click the channel, then Copy → Copy link.' }];
+  }
+  let info;
+  try {
+    info = await channelInfo(id);
+  } catch {
+    return [{ key: 'channel', label, status: 'warn', detail: "Slack didn't answer, so we couldn't check your channel. Reviewers will." }];
+  }
+  if (!info.ok) {
+    if (info.error === 'channel_not_found') {
+      return [{ key: 'channel', label, status: 'fail', detail: "We couldn't find that channel. It has to be a public channel in the Hack Club Slack." }];
+    }
+    console.error(`[ship checks] conversations.info ${id}: ${info.error}`);
+    return [{ key: 'channel', label, status: 'warn', detail: "We couldn't check your channel right now. Reviewers will." }];
+  }
+  if (info.isPrivate) return [{ key: 'channel', label, status: 'fail', detail: 'Your channel is private: make it public, so reviewers can see your bot.' }];
+  if (info.isArchived) return [{ key: 'channel', label, status: 'fail', detail: 'That channel is archived. Use a channel that is still open.' }];
+  return [
+    { key: 'channel', label, status: 'pass', detail: `#${info.name}` },
+    await botCheck(id, botLink),
+    ...(info.creator && info.creator !== slackId
+      ? [{ key: 'channel_owner', label: 'Your own channel', status: 'warn' as const, detail: `#${info.name} was made by someone else. That's OK if your bot really lives there, but reviewers will check.` }]
+      : []),
+  ];
+}
+
+/** Which bot they say is theirs: an app ID (A...) from their app's page on
+ *  api.slack.com/apps/A... (or app.slack.com/app-settings/T.../A...), or a member ID (U...) from its Slack profile link
+ *  (hackclub.slack.com/team/U...) or pasted as it is. */
+export function slackBotRef(link: string): { app: string } | { user: string } | null {
+  const text = link.trim();
+  const app = /(?:^|\/apps\/|\/app-settings\/T[A-Z0-9]+\/)(A[A-Z0-9]{6,14})(?:[/?#]|$)/.exec(text)?.[1];
+  if (app) return { app };
+  const user = /(?:^|\/team\/|\/user\/)([UW][A-Z0-9]{6,14})(?:[/?#]|$)/.exec(text)?.[1];
+  return user ? { user } : null;
+}
+
+// how many members' profiles we look through for a bot named by its app
+const MAX_LOOKED_AT = 300;
+
+/** Their bot (the one they linked) is in the channel, as it has to be to
+ *  see people join, and has its own picture rather than Slack's default.
+ *  A profile link can be a user account their code runs as (a selfbot). */
+async function botCheck(channel: string, botLink: string): Promise<ShipCheck> {
+  const label = 'The bot is in the channel with their own pfp';
+  const ref = slackBotRef(botLink);
+  if (!ref) {
+    return { key: 'bot', label, status: 'fail', detail: "Paste your bot's link: on api.slack.com/apps, open your app and copy the page's address (api.slack.com/apps/A...)." };
+  }
+  try {
+    const { members, complete } = await channelMembers(channel);
+    let bot = null;
+    if ('user' in ref) {
+      // a bot user, or a user account their own code runs (a selfbot): both
+      // have to be in the channel with their own picture
+      const user = await slackUser(ref.user);
+      if (!user) return { key: 'bot', label, status: 'fail', detail: "We couldn't find that Slack account. Paste your bot's link: api.slack.com/apps/A..., or its Slack profile link." };
+      if (members.includes(user.id)) bot = user;
+    } else {
+      // named by its app: look through the channel's members for its bot user
+      for (let i = 0; i < Math.min(members.length, MAX_LOOKED_AT) && !bot; i += 8) {
+        const users = await Promise.all(members.slice(i, Math.min(i + 8, MAX_LOOKED_AT)).map(slackUser));
+        bot = users.find((u) => u?.isBot && u.appId === ref.app) ?? null;
+      }
+      if (!bot && (!complete || members.length > MAX_LOOKED_AT)) {
+        return { key: 'bot', label, status: 'warn', detail: "Your channel is big, so we couldn't find your bot in it. Reviewers will check." };
+      }
+    }
+    if (!bot) {
+      return { key: 'bot', label, status: 'fail', detail: "Your bot isn't in your channel, so it can't see people join. Add it: type /invite @your-bot's-name in your channel, then check again." };
+    }
+    if (!bot.customPicture) {
+      return {
+        key: 'bot',
+        label,
+        status: 'fail',
+        detail: bot.isBot
+          ? `${bot.name} still has Slack's default picture. Give it its own: api.slack.com/apps → your app → Basic Information → App icon, then check again.`
+          : `${bot.name} still has Slack's default picture. Give the account its own profile picture, then check again.`,
+      };
+    }
+    return { key: 'bot', label, status: 'pass', detail: bot.isBot ? bot.name : `${bot.name} (a selfbot: a user account)` };
+  } catch (error) {
+    console.error(`[ship checks] bot in ${channel}: ${error}`);
+    return { key: 'bot', label, status: 'warn', detail: "We couldn't check your bot right now. Reviewers will." };
+  }
 }

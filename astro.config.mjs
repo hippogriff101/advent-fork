@@ -52,6 +52,11 @@ export default defineConfig({
       HACKATIME_ADMIN_KEY: envField.string({ ...secret, optional: true }),
       // optional: lets the hardware ship checks (src/lib/shipChecks.ts) use more than GitHub's 60 calls an hour
       GITHUB_TOKEN: envField.string({ ...secret, optional: true }),
+      // the Slack bot feature checker (checker/: its own deployment, inside
+      // the cluster) and the secret it wants with every request. Unset, Slack
+      // bot missions skip the feature check (reviewers check by hand)
+      CHECKER_URL: envField.string({ context: 'server', access: 'secret', optional: true }),
+      CHECKER_SECRET: envField.string({ ...secret, optional: true }),
 
       // Ari (Hack Club's review platform). Leave unset to keep
       // submissions in Advent without sending them for review.

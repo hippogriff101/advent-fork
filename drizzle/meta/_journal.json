@@ -141,6 +141,69 @@
       "when": 1797554499946,
       "tag": "0019_club_members_user",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797556625070,
+      "tag": "0020_time_waivers",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797560656366,
+      "tag": "0021_slack_bot_missions",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797573708579,
+      "tag": "0022_bot_link",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797584259762,
+      "tag": "0023_nest",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797592506094,
+      "tag": "0024_submission_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797607716278,
+      "tag": "0025_guide_versions",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1797609460616,
+      "tag": "0026_expert_overview",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1797610007625,
+      "tag": "0027_guide_track",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1797670645540,
+      "tag": "0028_waiver_late",
+      "breakpoints": true
     }
   ]
 }

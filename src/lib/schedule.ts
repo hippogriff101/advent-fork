@@ -80,8 +80,22 @@ export type WindowState = 'upcoming' | 'open' | 'closed';
  *  go by midnight. */
 export const SUBMIT_GRACE_MS = 30 * 60_000;
 
-/** When sending stops (midnight plus the grace). */
-export const submitsUntil = (w: MissionWindow) => new Date(w.end.getTime() + SUBMIT_GRACE_MS);
+/** One-off extra time on top of the grace, keyed by when the mission
+ *  closes (ISO). Day 4 (closing midnight ET 18 Dec): 30 more minutes, so
+ *  until 01:00 ET, for people whose Lapse processing ran late. */
+const EXTRA_GRACE_MS: Record<string, number> = {
+  '2026-12-18T05:00:00.000Z': 30 * 60_000,
+  // Day 4 (closing midnight ET 19 Dec): until 02:00 ET
+  '2026-12-19T05:00:00.000Z': 90 * 60_000,
+};
+
+/** When sending stops (midnight plus the grace, plus any one-off extra). */
+export const submitsUntil = (w: MissionWindow) =>
+  new Date(w.end.getTime() + SUBMIT_GRACE_MS + (EXTRA_GRACE_MS[w.end.toISOString()] ?? 0));
+
+/** Whether a mission has one-off extra time (announced, so its Submit
+ *  buttons stay on through it). */
+export const hasExtraGrace = (w: MissionWindow) => w.end.toISOString() in EXTRA_GRACE_MS;
 
 /** Whether a project can be sent now: open, or in the quiet grace after. */
 export function acceptingSubmissions(w: MissionWindow, now = new Date()): boolean {

@@ -29,6 +29,30 @@ function describe(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 300) : "Couldn't reach Ari.";
 }
 
+/** Takes a ship back out of Ari's review ("Undo ship"). Ari only allows it
+ *  while the review is still open. Resolves null once Ari no longer has it
+ *  open (or never had it), or why it can't be taken back. */
+export async function withdrawFromAri(submissionId: string): Promise<string | null> {
+  if (!ariConfigured()) return null;
+  const reviewed = "A reviewer has already looked at this one, so it can't be taken back.";
+  try {
+    await ari().ships.withdraw(submissionId);
+    return null;
+  } catch (error) {
+    if (error instanceof AriApiError && error.code === 'not_found') return null;   // Ari never got it
+    if (error instanceof AriApiError && error.code === 'not_queued') {
+      // nothing open: already withdrawn (a retry), or already reviewed
+      const status = await ari().ships.status({ external_id: submissionId }).catch(() => null);
+      return status?.phase === 'withdrawn' ? null : reviewed;
+    }
+    // the SDK doesn't retry a withdrawal: ask Ari whether it went through
+    const status = await ari().ships.status({ external_id: submissionId }).catch(() => null);
+    if (status?.phase === 'withdrawn') return null;
+    console.error('[ari] withdraw failed', submissionId, error);
+    return "Couldn't reach the review system to take it back. Try again in a minute.";
+  }
+}
+
 /** Send (or, after "changes", send again) a submission for review.
  *  The outcome is saved on the submission: ariId, or ariError.
  *  reopen (an admin sending a rejected one again): once Ari takes it, it's
@@ -78,8 +102,26 @@ export async function sendToAri(
     const result = await ari().ships.create({
       external_id: s.id,
       title: `Advent day ${s.day}: ${m.title}`.slice(0, 200),
-      // their twist goes under the description, so reviewers see it in Ari
-      description: s.twist ? `${s.description}\n\nWhat I made my own: ${s.twist}` : s.description,
+      // their twist goes under the description, so reviewers see it in Ari;
+      // so does a time waiver, since Ari will measure little or no time
+      description: [
+        s.description,
+        s.guideTrack && `Guide I followed: ${s.guideTrack}`,
+        s.twist && `What I made my own: ${s.twist}`,
+        // Slack bot missions: the extra features, and what the checker found
+        s.botLink && `My bot: ${s.botLink}`,
+        s.botFeatures && `My bot's extra features: ${s.botFeatures}`,
+        s.onNest !== null && `Hosted on Nest: ${s.onNest ? 'yes' : 'no'}`,
+        // a pass is just "pass": the model's own words only matter when it has doubts
+        s.featureCheck && (s.featureCheck.status === 'pass'
+          ? `[Advent's feature check (opencode): pass]`
+          : `[Advent's feature check (opencode): ${s.featureCheck.status}. ${s.featureCheck.reason}${
+              s.featureCheck.features?.some((f) => f.confirmed)
+                ? ` Found in the code: ${s.featureCheck.features.filter((f) => f.confirmed).map((f) => `${f.name} (${f.file})`).join('; ')}.`
+                : ''
+            }]`),
+        s.timeWaiver && `[Advent organizers waived the time requirement for this ship: ${s.timeWaiver}]`,
+      ].filter(Boolean).join('\n\n'),
       maker: {
         email: u.email,
         name: u.name ?? u.email,
@@ -109,6 +151,17 @@ export async function sendToAri(
         cad_mission: m.cad,
         hardware_mission: m.hardware,   // its time is Lapse recordings only
         twist: s.twist,                 // "What did you make your own?" (missions that ask)
+        guide_track: s.guideTrack,      // two-version missions: 'beginner', 'expert', or what they did instead
+        slack_bot_mission: m.slackBot,
+        bot_features: s.botFeatures,     // Slack bot missions: their 2 extra features, in their words
+        bot_link: s.botLink,             // ...and which bot is theirs
+        on_nest: s.onNest,               // ...and whether they say it's on Nest (Nest sticker)
+        // ...and what the feature checker said (pass, fail, error), and found
+        feature_check: s.featureCheck?.status ?? null,
+        feature_check_reason: s.featureCheck?.reason ?? null,
+        feature_check_found: (s.featureCheck?.features ?? []).filter((f) => f.confirmed).map((f) => `${f.name} (${f.file})`),
+        time_waived: Boolean(s.timeWaiver),   // an admin let them send it without the time check
+        time_waiver_reason: s.timeWaiver,
         github_username: u.githubUsername,
         source_url: s.sourceUrls[0] ?? null,   // the first Onshape document (kept for older readers)
         source_urls: s.sourceUrls,             // every Onshape document

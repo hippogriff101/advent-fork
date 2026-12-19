@@ -89,6 +89,9 @@ body.platform {
   height: auto;
 }
 
+.dash-logo img { transition: filter 0.2s ease; }
+.dash-logo:hover img { filter: brightness(1.12); }
+
 /* ----- Calendar ----- */
 .dash-center {
   position: relative;
@@ -857,7 +860,7 @@ body:has(.page-cover.lifting) .dash-logo {
 
 /* the prizes page has no blue strip either: it comes down from above the
    screen (after the logo has gone up) and goes all the way back up */
-body.platform.platform-prizes .torn.page-cover.dropping { animation-name: cover-drop-from-above; }
+body.platform.platform-prizes .torn.page-cover.dropping { animation-name: cover-drop-from-above; animation-fill-mode: both; }   /* above the screen from the very start, even while waiting */
 body.platform.platform-prizes .torn.page-cover.lifting { animation-name: cover-lift; }
 
 @keyframes cover-lift {
@@ -884,6 +887,8 @@ body.platform.platform-prizes .torn.page-cover.lifting { animation-name: cover-l
 /* (a real scrollbar, always there, instead of empty space kept for one:
    the blue strip can't cover that empty space, so it showed as a gap) */
 html:has(body.platform-mission) { overflow-y: scroll; }
+html:has(.mission-choose) { overflow-y: auto; scrollbar-width: none; }   /* the pick-your-guide page: no scrollbar (it still scrolls on phones) */
+html:has(.settings-page) { overflow-y: auto; scrollbar-width: none; }   /* Settings: no scrollbar, so it lines up with the calendar and gift shop (it still scrolls) */
 /* every platform page: the menu's bow sticks out a little past the right
    edge of the screen; that bit is cut off rather than scrolled to */
 html:has(body.platform) { overflow-x: clip; }
@@ -2001,6 +2006,10 @@ body.platform-prizes .events { visibility: hidden; }
 .ship-check.pass strong { color: #4f8a4b; }
 .ship-check.warn .ship-check-icon { background: #d98c2b; }
 .ship-check.fail .ship-check-icon { background: #c83f34; }
+.ship-check.pending .ship-check-icon { background: #9c7656; animation: ship-check-pulse 1.2s ease-in-out infinite; }
+@keyframes ship-check-pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .ship-check.pending .ship-check-icon { animation: none; } }
+.ship-checks-features { margin-top: calc(12 * var(--u)); }
 
 /* each question: its name, then the box */
 .submit-field {
@@ -2027,6 +2036,17 @@ body.platform-prizes .events { visibility: hidden; }
 .submit-choice { display: flex; gap: calc(24 * var(--u)); }
 .submit-choice label { display: flex; align-items: center; gap: calc(8 * var(--u)); cursor: pointer; }
 .submit-choice input { width: calc(18 * var(--u)); height: calc(18 * var(--u)); accent-color: #c83f34; margin: 0; }
+/* Slack bot missions: "No" for Nest shows a nudge towards it */
+.nest-nudge {
+  display: none;
+  margin: calc(4 * var(--u)) 0 0;
+  padding: calc(10 * var(--u)) calc(14 * var(--u));
+  background: #fdf0dc;
+  border-left: calc(4 * var(--u)) solid #d98a1c;
+  border-radius: 4px;
+}
+.nest-nudge a { margin-left: calc(4 * var(--u)); color: #c83f34; font-weight: 700; white-space: nowrap; }
+.submit-field:has(input[name="onNest"][value="no"]:checked) .nest-nudge { display: block; }
 .source-link,
 .source-files { display: none; flex-direction: column; gap: calc(6 * var(--u)); margin-top: calc(14 * var(--u)); }
 .submit-source:has(input[value="yes"]:checked) .source-link,
@@ -2178,6 +2198,42 @@ body.platform-prizes .events { visibility: hidden; }
 .picker.is-enough .picker-need { color: #3f7d3a; }
 .picker.is-enough .picker-need::before { content: '✓ '; }
 
+/* the picker's name, with Refresh at the right (loads just the picker again) */
+.submit-field legend.picker-legend {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: calc(12 * var(--u));
+}
+.picker-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6 * var(--u));
+  flex: none;
+  padding: calc(4 * var(--u)) calc(10 * var(--u));
+  background: #fff8f6;
+  border: calc(2 * var(--u)) solid #ecc9c4;
+  border-radius: 999px;
+  color: #c83f34;
+  font: inherit;
+  font-family: 'Tarif', Georgia, serif;
+  font-size: calc(14 * var(--u));
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.picker-refresh:hover { background: #fdefec; border-color: #e2a8a3; }
+.picker-refresh:focus-visible { outline: calc(2 * var(--u)) solid #c83f34; outline-offset: calc(2 * var(--u)); }
+.picker-refresh:disabled { cursor: progress; opacity: 0.75; }
+.picker-refresh svg { width: calc(14 * var(--u)); height: calc(14 * var(--u)); }
+.picker-refresh.is-loading svg { animation: picker-spin 700ms linear infinite; }
+@keyframes picker-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .picker-refresh.is-loading svg { animation: none; }
+}
+
 /* the screenshot box: dashed, click to pick; shows the picture once uploaded */
 .submit-drop {
   position: relative;
@@ -2270,6 +2326,30 @@ body.platform-prizes .events { visibility: hidden; }
 .submit-sent { display: flex; gap: calc(20 * var(--u)); align-items: flex-start; margin-top: calc(14 * var(--u)); }
 .submit-sent img { width: calc(180 * var(--u)); border-radius: 4px; }
 .submit-sent ul { margin: 0; padding-left: calc(20 * var(--u)); }
+/* "Undo ship": until the mission closes, while it's waiting for review */
+.submit-undo {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(10 * var(--u)) calc(16 * var(--u));
+  align-items: center;
+  justify-content: space-between;
+  margin-top: calc(16 * var(--u));
+  padding-top: calc(14 * var(--u));
+  border-top: calc(2 * var(--u)) dotted rgba(200, 63, 52, 0.3);
+}
+.submit-undo p { flex: 1 1 calc(280 * var(--u)); color: #6b4a3a; }
+.submit-undo a { color: #c83f34; }
+.submit-undo-button {
+  padding: calc(6 * var(--u)) calc(16 * var(--u));
+  font: inherit;
+  font-weight: 700;
+  color: #c83f34;
+  background: none;
+  border: calc(2 * var(--u)) dashed #c83f34;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.submit-undo-button:hover { background: rgba(200, 63, 52, 0.08); }
 
 /* past days' missions: a banner right across the top of the screen, and the
    page moved down under it (--banner = its height: two lines on phones) */
@@ -2328,3 +2408,100 @@ body:has(.closed-banner) { --banner: 42px; padding-top: var(--banner); }
 .settings-choice span { display: flex; flex-direction: column; gap: calc(2 * var(--u)); }
 .settings-choice small { font-size: inherit; color: #9c7656; }
 
+
+/* ----- a mission with two versions of its guide (beginner / expert) -----
+   First a page to pick one: just a card for each, the same white card as
+   the overview's (picture at the top, short description, then its button,
+   striped like Start the Guide). Once picked, a dashed button under
+   "Back to Calendar" switches to the other version. */
+.mission-choose {                 /* the cards: 40% of the free space above them, 60% below */
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 2 * 70px);
+}
+.mission-choose::before { content: ''; flex: 2; }   /* 2 parts of space above… */
+.mission-choose::after  { content: ''; flex: 3; }   /* …3 below = 40% / 60% */
+.mission-choose-head {            /* "Pick your guide!" and its subtitle, above the cards */
+  margin-bottom: calc(18 * var(--u));
+  text-align: center;
+  color: #c83f34;
+}
+.mission-choose-head h1 {         /* the size of a mission's title */
+  margin: 0 0 calc(4 * var(--u));
+  font-family: 'Tropikal', 'Tarif', Georgia, serif;
+  font-size: max(28px, calc(40 * var(--u)));
+  line-height: 1.1;
+}
+.mission-choose-head p {
+  margin: 0;
+  font-size: max(16px, calc(19 * var(--u)));
+  font-style: italic;
+  font-weight: 500;
+}
+.mission-versions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: calc(14 * var(--u));
+}
+.mission-version {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(14 * var(--u));
+  padding: calc(26 * var(--u)) calc(22 * var(--u)) calc(20 * var(--u));
+  background: #fffdfd;
+  border: 3px solid #d9bdb0;
+  border-radius: 8px;
+  text-align: center;
+}
+.mission-version-image {
+  width: 100%;
+  max-height: calc(220 * var(--u));
+  object-fit: contain;
+}
+.mission-version-text {           /* the guide's text size and colour */
+  flex: 1;                        /* pushes the buttons down, so both line up */
+  color: #4a2c2a;
+  font-size: max(16px, calc(18 * var(--u)));
+  font-weight: 500;
+  line-height: 1.6;
+}
+.mission-version-text p { margin: 0 0 calc(6 * var(--u)); }
+.mission-version-text p:last-child { margin-bottom: 0; }
+.mission-version-text a { color: #c83f34; }
+.mission-version .mission-button {   /* like Start the Guide */
+  align-self: stretch;
+  height: calc(50 * var(--u));
+  box-sizing: border-box;
+  background: repeating-linear-gradient(
+    45deg,
+    #c83f34 0 calc(10 * var(--u)),
+    #d04b40 calc(10 * var(--u)) calc(20 * var(--u))
+  );
+  border: calc(3 * var(--u)) solid #a10d15;
+  border-radius: 8px;
+  transition: box-shadow 0.15s ease;
+}
+.mission-version .mission-button:hover {
+  scale: none;
+  box-shadow: inset 0 0 0 999px rgba(255, 245, 230, 0.12);
+}
+
+/* "Switch to expert": under Back to Calendar, dashed like Submit */
+.mission-back.mission-switch {
+  margin-top: calc(10 * var(--u));
+  background: none;
+  border-style: dashed;
+  color: #c83f34;
+}
+.mission-back.mission-switch:hover { box-shadow: none; text-decoration: underline; }
+
+@media (max-width: 700px) {
+  .mission-versions { grid-template-columns: 1fr; }
+  .mission-version .mission-button { height: 48px; font-size: 18px; }
+}
+
+/* the submit form's "Which guide did you follow?": the box to type in only
+   shows once "Other" is picked */
+.track-other { display: none; margin-top: 8px; }
+.submit-field:has(input[name="guideTrack"][value="other"]:checked) .track-other { display: block; }

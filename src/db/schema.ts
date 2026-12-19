@@ -15,6 +15,15 @@ import {
   uuid,
 } from 'drizzle-orm/pg-core';
 
+/** What the Slack bot feature checker (checker/server.mjs) said about a
+ *  repo: pass, fail, or error (it couldn't check). */
+export type FeatureCheckResult = {
+  status: 'pass' | 'fail' | 'error';
+  reason: string;
+  features?: { name: string; file: string; confirmed: boolean }[];
+  sha?: string;
+};
+
 const timestamps = {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true })
@@ -87,6 +96,24 @@ export const missions = pgTable('missions', {
   /** the guide, in Markdown. Each "# Heading" starts a section (its own
    *  page in the guide), each "## Heading" a part inside that section */
   guide: text('guide').notNull().default(''),
+  /** a second, expert version of the guide (Markdown, like `guide`). When
+   *  it's filled in, the overview offers both: a card for each version
+   *  (picture, short description, button), and `guide` is the beginner one */
+  expertGuide: text('expert_guide').notNull().default(''),
+  /** the two cards: each version's picture (an image address) and short
+   *  description (Markdown) */
+  beginnerImage: text('beginner_image').notNull().default(''),
+  beginnerBlurb: text('beginner_blurb').notNull().default(''),
+  expertImage: text('expert_image').notNull().default(''),
+  expertBlurb: text('expert_blurb').notNull().default(''),
+  /** the expert version's own overview: its description, picture, "Already
+   *  an expert?" box and requirements (each left empty = the same as the
+   *  beginner version's) */
+  expertDescription: text('expert_description').notNull().default(''),
+  /** the expert version's picture on the overview's right (empty = the same) */
+  expertImageUrl: text('expert_image_url').notNull().default(''),
+  expertExpertText: text('expert_expert_text').notNull().default(''),
+  expertRequirements: text('expert_requirements').notNull().default(''),
   /** a CAD mission: the submit form asks for a Printables link instead of a
    *  GitHub repo and playable link (time still comes from Hackatime, where
    *  Lapse shows up as a project) */
@@ -100,6 +127,11 @@ export const missions = pgTable('missions', {
   /** the submit form asks "What did you make your own?" (required), for
    *  guided missions where a copy of the tutorial isn't approved */
   askTwist: boolean('ask_twist').notNull().default(false),
+  /** a Slack bot mission: the playable link is the public Slack channel the
+   *  bot lives in, and the pre-ship checks look at that channel and ask
+   *  opencode whether the bot does 2 things beyond its welcome message
+   *  (src/lib/shipChecks.ts, checker/) */
+  slackBot: boolean('slack_bot').notNull().default(false),
   /** unpublished missions never open, even on their date */
   published: boolean('published').notNull().default(false),
   ...timestamps,
@@ -140,9 +172,28 @@ export const submissions = pgTable(
       .default(sql`'{}'::text[]`),
     /** coding time in those projects inside the mission's window, at submit time */
     hackatimeSeconds: integer('hackatime_seconds').notNull(),
+    /** sent without the time check, because an admin waived it for them
+     *  (time_waivers): why, as the admin wrote it */
+    timeWaiver: text('time_waiver'),
     /** "What did you make your own?": their twist on the tutorial, on
      *  missions that ask (missions.askTwist) */
     twist: text('twist'),
+    /** missions with two versions of the guide: which one they followed,
+     *  'beginner' or 'expert', or (picking Other) what they did instead,
+     *  in their words */
+    guideTrack: text('guide_track'),
+    /** Slack bot missions: the bot's extra features, as they described them
+     *  for the pre-ship check */
+    botFeatures: text('bot_features'),
+    /** Slack bot missions: which bot is theirs (its app's page on
+     *  api.slack.com/apps, or its Slack profile link) */
+    botLink: text('bot_link'),
+    /** Slack bot missions: whether they say it's hosted on Nest, Hack
+     *  Club's free Linux server (those get a Nest sticker) */
+    onNest: boolean('on_nest'),
+    /** Slack bot missions: what the feature checker said at submit time
+     *  ({ status, reason, features }), for reviewers */
+    featureCheck: jsonb('feature_check').$type<FeatureCheckResult>(),
     /** "How did you find today's guide?" (optional) */
     guideFeedback: text('guide_feedback'),
     /** the mission's 24 hours (midnight to midnight ET) */
@@ -161,6 +212,76 @@ export const submissions = pgTable(
   },
   (t) => [unique('submissions_user_day').on(t.userId, t.day)],
 );
+
+/**
+ * What someone had sent for a day before they took it back ("Undo ship",
+ * allowed until the mission closes while the review is still open). The
+ * submit form fills itself in from this, so sending it again (say, after
+ * moving their bot to Nest) is quick. One per person per day; replaced by
+ * the next undo, deleted once they send it again.
+ */
+export const submissionDrafts = pgTable(
+  'submission_drafts',
+  {
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    day: integer('day')
+      .notNull()
+      .references(() => missions.day),
+    /** the form's fields as they were sent (see SubmissionDraftFields) */
+    fields: jsonb('fields').$type<SubmissionDraftFields>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.day] })],
+);
+
+export interface SubmissionDraftFields {
+  codeUrl: string;
+  demoUrl: string | null;
+  sourceUrls: string[];
+  screenshotUrl: string;
+  description: string;
+  hackatimeProjects: string[];
+  guideFeedback: string | null;
+  twist: string | null;
+  guideTrack?: string | null;
+  botFeatures: string | null;
+  botLink: string | null;
+  onNest: boolean | null;
+  /** CAD missions: the files that were sent (they stay uploaded, unattached) */
+  modelFileIds: string[];
+}
+
+/**
+ * An admin letting one person send one day's mission without the
+ * Hackatime/Lapse time check (they forgot to record it, Hackatime was down...),
+ * added at /admin/missions/N. Their submission notes the waiver, and Ari is told.
+ */
+export const timeWaivers = pgTable(
+  'time_waivers',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    day: integer('day')
+      .notNull()
+      .references(() => missions.day),
+    /** why, as the admin wrote it ("forgot to start Lapse, PCB checked in #advent") */
+    reason: text('reason').notNull(),
+    /** no Hackatime/Lapse time check (picking projects is optional, no minimum) */
+    skipTime: boolean('skip_time').notNull().default(true),
+    /** they can send it after the mission closes (the time still counts from its 24 hours) */
+    late: boolean('late').notNull().default(false),
+    /** the admin who added it */
+    grantedBy: uuid('granted_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique('time_waivers_user_day').on(t.userId, t.day)],
+);
+
+export type TimeWaiver = typeof timeWaivers.$inferSelect;
 
 /** Ari webhook deliveries already handled, so a resend isn't applied twice. */
 export const ariDeliveries = pgTable('ari_deliveries', {

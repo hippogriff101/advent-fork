@@ -11,6 +11,12 @@ export const prerender = false;
 
 const me = Astro.locals.user!;
 
+// where the back button goes: the platform page you opened Settings from
+// (?from=..., only our own /app pages), or the calendar
+const fromParam = Astro.url.searchParams.get('from') ?? '';
+const from = /^\/app\/[\w\/-]*$/.test(fromParam) && !fromParam.startsWith('/app/settings') ? fromParam : '/app/';
+const keep = from === '/app/' ? '' : `&from=${encodeURIComponent(from)}`;
+
 if (Astro.request.method === 'POST') {
   const form = await Astro.request.formData();
   const wanted = new Set(form.getAll('get').map(String));
@@ -21,7 +27,7 @@ if (Astro.request.method === 'POST') {
     ...[...shown].filter((id) => !wanted.has(id)),
   ];
   await saveMuted(me.id, muted);
-  return Astro.redirect('/app/settings/?saved=1', 303);
+  return Astro.redirect(`/app/settings/?saved=1${keep}`, 303);
 }
 const saved = Astro.url.searchParams.has('saved');
 
@@ -35,10 +41,10 @@ const groups = [...new Set(choices.map((c) => c.group))];
 <Platform title="Settings" mission>
 
   <Fragment slot="left">
-    <a class="mission-back" href="/app/" data-cover>&lt; Back to Calendar</a>
+    <a class="mission-back" href={from}>&lt; Back</a>
   </Fragment>
 
-  <div class="mission">
+  <div class="mission settings-page">
     <div class="guide-paper">
       <article class="guide-card submit-card">
         <h1>Settings</h1>

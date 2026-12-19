@@ -67,7 +67,8 @@ async function guard(context: APIContext, next: MiddlewareNext): Promise<Respons
     if (!user) return context.redirect('/auth/login');
     const clubsPage = path === '/admin/clubs' || path.startsWith('/admin/clubs/');
     if (!context.locals.isAdmin && !(context.locals.isClubsTeam && clubsPage)) {
-      return new Response('Not found', { status: 404 });
+      // an empty 404: Astro fills it with the 404 page
+      return new Response(null, { status: 404 });
     }
     return next();
   }

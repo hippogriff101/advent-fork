@@ -1,16 +1,17 @@
 // Submitting a day's mission: checks everything, saves it, sends it to Ari.
 import { HACKATIME_MIN_MINUTES } from 'astro:env/server';
 import { and, count, eq, inArray, isNull, notInArray } from 'drizzle-orm';
-import { db, modelFiles, submissions, users, type Mission, type Submission, type User } from '../db';
-import { sendToAri } from './ari';
+import { db, modelFiles, submissionDrafts, submissions, timeWaivers, users, type Mission, type Submission, type TimeWaiver, type User } from '../db';
+import { sendToAri, withdrawFromAri } from './ari';
 import { addressShared } from './hca';
 import { queueSubmissionMessage } from './slackMessages';
 import { kickQueue } from './slackQueue';
 import { formatDuration, HackatimeError, lapseProjects, listProjects, secondsBetween } from './hackatime';
-import { blocking, hardwareChecks } from './shipChecks';
+import { blocking, hardwareChecks, MAX_FEATURES, MIN_FEATURES, slackBotChecks } from './shipChecks';
 import { isSourceName, isStepName, MAX_MODEL_FILES, pickedFiles } from './modelFiles';
 import { acceptingSubmissions, localMidnight, missionWindow, MISSION_TIME_ZONE, submitsUntil, TRACKING_START_DATE } from './schedule';
 import { deleteObject, isOurScreenshot } from './storage';
+import type { FeatureCheckResult, SubmissionDraftFields } from '../db/schema';
 
 /** Days complete: the missions you've shipped (in review, changes asked
  *  for, or approved; not ones a reviewer rejected). The calendar's
@@ -32,18 +33,107 @@ export async function findSubmission(userId: string, day: number): Promise<Submi
   return row ?? null;
 }
 
-/** Whether this person may send this mission now, and if not, why. */
-export function canSubmit(user: User, mission: Mission, existing: Submission | null): string | null {
+/** An admin's waiver for this person on this day, if there is one: of the
+ *  time check, of the deadline (sending it after it closes), or both */
+export async function findTimeWaiver(userId: string, day: number): Promise<TimeWaiver | null> {
+  const [row] = await db
+    .select()
+    .from(timeWaivers)
+    .where(and(eq(timeWaivers.userId, userId), eq(timeWaivers.day, day)))
+    .limit(1);
+  return row ?? null;
+}
+
+/** Whether this person may send this mission now, and if not, why. A
+ *  waiver with "late" lets them send it after it closes. */
+export function canSubmit(user: User, mission: Mission, existing: Submission | null, waiver?: TimeWaiver | null): string | null {
   if (user.bannedAt) return "Your account can't submit missions. Ask in #advent if you think that's a mistake.";
   if (!user.slackId) return 'Your Hack Club account has no Slack ID linked, which submissions need.';
   if (!mission.published) return 'This mission is closed.';
   if (existing && existing.status !== 'changes') return "You've already sent this mission.";
   // after "changes", it can be sent again even once the day is over:
   // the time still has to come from the original 24 hours
-  if (!existing && !acceptingSubmissions(missionWindow(mission.date))) {
+  if (!existing && !waiver?.late && !acceptingSubmissions(missionWindow(mission.date))) {
     return 'This mission is closed.';
   }
   return null;
+}
+
+/** Whether this person may take back ("Undo ship") what they sent, and if
+ *  not, why. Only until the mission closes, and only while it's waiting
+ *  for review (Ari can't withdraw one a reviewer has decided on). */
+export function canUndo(user: User, mission: Mission, existing: Submission | null): string | null {
+  if (!existing) return "You haven't sent this mission.";
+  if (user.bannedAt) return "Your account can't change submissions.";
+  if (existing.status !== 'in_review') return 'This one has already been reviewed.';
+  if (!mission.published || !acceptingSubmissions(missionWindow(mission.date))) {
+    return "This mission has closed, so it can't be taken back any more.";
+  }
+  return null;
+}
+
+class JustReviewed extends Error {}
+
+/** "Undo ship": takes it back out of review and deletes it, keeping what
+ *  they'd filled in (submissionDrafts) so the form is ready to send again. */
+export async function undoSubmission(user: User, mission: Mission, existing: Submission | null): Promise<SubmitResult> {
+  const blocked = canUndo(user, mission, existing);
+  if (blocked) return { ok: false, error: blocked };
+  const s = existing!;
+  const refused = await withdrawFromAri(s.id);
+  if (refused) return { ok: false, error: refused };
+
+  const deleted = await db.transaction(async (tx) => {
+    const files = await tx
+      .select({ id: modelFiles.id })
+      .from(modelFiles)
+      .where(eq(modelFiles.submissionId, s.id));
+    const fields: SubmissionDraftFields = {
+      codeUrl: s.codeUrl,
+      demoUrl: s.demoUrl,
+      sourceUrls: s.sourceUrls,
+      screenshotUrl: s.screenshotUrl,
+      description: s.description,
+      hackatimeProjects: s.hackatimeProjects,
+      guideFeedback: s.guideFeedback,
+      twist: s.twist,
+      guideTrack: s.guideTrack,
+      botFeatures: s.botFeatures,
+      botLink: s.botLink,
+      onNest: s.onNest,
+      modelFileIds: files.map((f) => f.id),
+    };
+    await tx
+      .insert(submissionDrafts)
+      .values({ userId: user.id, day: s.day, fields })
+      .onConflictDoUpdate({ target: [submissionDrafts.userId, submissionDrafts.day], set: { fields, createdAt: new Date() } });
+    // CAD files stay uploaded (theirs, unattached) so they can be sent again,
+    // instead of going with the submission
+    await tx.update(modelFiles).set({ submissionId: null }).where(eq(modelFiles.submissionId, s.id));
+    // only if it's still waiting for review (a decision could land
+    // meanwhile); if not, none of this happens
+    const gone = await tx
+      .delete(submissions)
+      .where(and(eq(submissions.id, s.id), eq(submissions.status, 'in_review')))
+      .returning({ id: submissions.id });
+    if (!gone.length) throw new JustReviewed();
+    return true;
+  }).catch((error) => {
+    if (error instanceof JustReviewed) return false;
+    throw error;
+  });
+  if (!deleted) return { ok: false, error: "This one has just been reviewed, so it can't be taken back." };
+  return { ok: true };
+}
+
+/** What they'd sent before taking it back, to fill the form in with */
+export async function findDraft(userId: string, day: number): Promise<SubmissionDraftFields | null> {
+  const [row] = await db
+    .select({ fields: submissionDrafts.fields })
+    .from(submissionDrafts)
+    .where(and(eq(submissionDrafts.userId, userId), eq(submissionDrafts.day, day)))
+    .limit(1);
+  return row?.fields ?? null;
 }
 
 function httpUrl(value: FormDataEntryValue | null): string | null {
@@ -94,7 +184,10 @@ async function hasReadme(owner: string, repo: string): Promise<boolean> {
   }
 }
 
-export type SubmitResult = { ok: true } | { ok: false; error: string };
+// fromChecks: the error is a pre-ship check failing (or still running).
+// The page checks again by itself when it loads, so it can take the message
+// down once its own check has the newer answer
+export type SubmitResult = { ok: true } | { ok: false; error: string; fromChecks?: boolean };
 
 /** What the form asks for. CAD missions (ticked at /admin) ask for a
  *  Printables link instead of a playable link and a GitHub repo; everything
@@ -102,7 +195,7 @@ export type SubmitResult = { ok: true } | { ok: false; error: string };
  *  missions (also ticked at /admin) want the playable link on itch.io.
  *  Hardware missions (ticked at /admin too) want only the GitHub repo and
  *  screenshot, no playable link, and their time has to be Lapse recordings. */
-export function formFor(mission: Pick<Mission, 'cad' | 'game' | 'hardware' | 'askTwist'>) {
+export function formFor(mission: Pick<Mission, 'cad' | 'game' | 'hardware' | 'askTwist' | 'slackBot' | 'expertGuide'>) {
   return {
     playable: !mission.cad && !mission.hardware, // a live, deployed link
     itch: !mission.cad && !mission.hardware && mission.game, // ...and on game dev missions, the game's itch.io page
@@ -112,6 +205,11 @@ export function formFor(mission: Pick<Mission, 'cad' | 'game' | 'hardware' | 'as
     models: mission.cad,           // CAD files, a STEP export among them
     source: mission.cad,           // the source files: Onshape's public share link, or (other editors) the file
     twist: mission.askTwist,       // "What did you make your own?" (ticked at /admin)
+    track: mission.expertGuide.trim() !== '',   // two versions of the guide: which one they followed
+    // Slack bot missions (ticked at /admin): the playable link is their public
+    // Slack channel, and they describe the bot's 2 extra features, which the
+    // pre-ship checks look for in the code (src/lib/shipChecks.ts)
+    slackBot: !mission.cad && !mission.hardware && mission.slackBot,
   } as const;
 }
 
@@ -121,7 +219,9 @@ export async function submitMission(
   existing: Submission | null,
   form: FormData,
 ): Promise<SubmitResult> {
-  const blocked = canSubmit(user, mission, existing);
+  // an admin can waive the time check and/or the deadline for someone (at /admin/missions/N)
+  const waiver = await findTimeWaiver(user.id, mission.day);
+  const blocked = canSubmit(user, mission, existing, waiver);
   if (blocked) return { ok: false, error: blocked };
   if (!addressShared(user)) return { ok: false, error: 'Share your address with Hack Club Auth first.' };
   const asks = formFor(mission);
@@ -139,21 +239,59 @@ export async function submitMission(
   const githubUsername = asks.github ? text(form, 'githubUsername', 39).replace(/^@/, '') : '';
   const guideFeedback = String(form.get('guideFeedback') ?? '').trim().slice(0, 2000) || null;
   const twist = asks.twist ? String(form.get('twist') ?? '').trim() : '';
+  // "beginner" / "expert", or for Other: what they typed
+  const trackPick = asks.track ? String(form.get('guideTrack') ?? '') : '';
+  const trackOther = String(form.get('guideTrackOther') ?? '').trim().slice(0, 200);
+  const guideTrack = trackPick === 'other' ? trackOther : trackPick;
+  const botFeatures = asks.slackBot ? String(form.get('botFeatures') ?? '').trim() : '';
+  const botLink = asks.slackBot ? String(form.get('botLink') ?? '').trim().slice(0, 300) : '';
+  const onNest = asks.slackBot ? String(form.get('onNest') ?? '') : '';   // "yes" / "no"
 
   // the links
-  if (asks.playable && !demoUrl) return { ok: false, error: 'Add the playable link: a live, deployed link to your project.' };
+  if (asks.playable && !demoUrl) {
+    return { ok: false, error: asks.slackBot ? 'Add the link to the public Slack channel your bot is in.' : 'Add the playable link: a live, deployed link to your project.' };
+  }
+  if (asks.slackBot) {
+    if (botFeatures.length < MIN_FEATURES) return { ok: false, error: 'List what your bot does beyond welcoming people: at least 2 things.' };
+    if (botFeatures.length > MAX_FEATURES) return { ok: false, error: `Keep the description of your features under ${MAX_FEATURES} characters.` };
+    if (onNest !== 'yes' && onNest !== 'no') return { ok: false, error: "Tell us if your bot is hosted on Hack Club's Nest." };
+  }
   // game dev missions: the game's page on itch.io (itch.io/... or you.itch.io/...)
   if (asks.itch && !/(^|\.)itch\.io$/.test(new URL(demoUrl!).hostname)) {
     return { ok: false, error: 'Add the link to your game on itch.io (you.itch.io/your-game).' };
   }
+  let featureCheck: FeatureCheckResult | null = null;
   if (asks.repo) {
     if (!codeUrl) return { ok: false, error: 'Add a link to your GitHub repo.' };
     const repo = githubRepo(codeUrl);
     if (!repo) return { ok: false, error: 'The code link has to be a GitHub repo (github.com/you/project).' };
-    if (mission.hardware) {
+    if (asks.slackBot) {
+      // the pre-ship checks the page shows, again, so a failure can't be
+      // skipped (the feature check is usually already done and kept)
+      const result = await slackBotChecks({
+        owner: repo.owner,
+        repo: repo.repo,
+        channel: demoUrl ?? '',
+        features: botFeatures,
+        botLink,
+        slackId: user.slackId!,
+        waitMs: 25_000,
+      });
+      const failed = blocking(result.checks);
+      if (failed) {
+        return {
+          ok: false,
+          fromChecks: true,
+          error: failed.status === 'pending'
+            ? "We're still checking your bot's features. Wait a few seconds, then press Submit again."
+            : `${failed.label}: ${failed.detail}`,
+        };
+      }
+      featureCheck = result.features;
+    } else if (mission.hardware) {
       // the pre-ship checks the page shows, again, so a failure can't be skipped
       const failed = blocking(await hardwareChecks(repo.owner, repo.repo));
-      if (failed) return { ok: false, error: `${failed.label}: ${failed.detail}` };
+      if (failed) return { ok: false, fromChecks: true, error: `${failed.label}: ${failed.detail}` };
     } else if (!(await hasReadme(repo.owner, repo.repo))) return { ok: false, error: 'Your GitHub repo needs a README.' };
   } else {
     if (!codeUrl || !/(^|\.)printables\.com$/.test(new URL(codeUrl).hostname)) {
@@ -196,13 +334,22 @@ export async function submitMission(
   if (!(await isOurScreenshot(screenshotUrl, user.id))) return { ok: false, error: 'Upload a screenshot of your project.' };
   if (description.length < 20) return { ok: false, error: 'Tell us a bit more about what you made (20 characters or more).' };
   if (description.length > 2000) return { ok: false, error: 'Keep the description under 2000 characters.' };
+  if (asks.track && !['beginner', 'expert', 'other'].includes(trackPick)) {
+    return { ok: false, error: 'Tell us which guide you followed: beginner, expert or other.' };
+  }
+  if (asks.track && trackPick === 'other' && trackOther.length < 3) {
+    return { ok: false, error: 'You picked Other for the guide: tell us what you did instead.' };
+  }
   if (asks.twist) {
     if (twist.length < 20) return { ok: false, error: 'Tell us what you made your own (20 characters or more): it won\'t be approved without your own twist.' };
     if (twist.length > 1000) return { ok: false, error: 'Keep "What did you make your own?" under 1000 characters.' };
   }
 
+  // with the time check waived, picking projects is optional, and there's no minimum
+  const skipTime = Boolean(waiver?.skipTime);
+
   // time: Hackatime (Lapse recordings show up there as projects too)
-  if (!projects.length) {
+  if (!projects.length && !skipTime) {
     return { ok: false, error: asks.lapse ? 'Pick the Lapse recording(s) of your work.' : 'Pick the Hackatime project(s) you worked in.' };
   }
 
@@ -217,23 +364,26 @@ export async function submitMission(
     : missionWindow(mission.date);
   const now = new Date();
   // the Hackatime check: those projects are theirs, with enough time today
+  // (with a waiver and nothing picked, there's nothing to check)
   let seconds = 0;
-  try {
-    const known = new Set(await listProjects(user.slackId!));
-    if (projects.some((p) => !known.has(p))) return { ok: false, error: "One of those isn't one of your Hackatime projects." };
-    // hardware missions: every project picked has to be a Lapse recording
-    if (asks.lapse) {
-      const lapse = await lapseProjects(user.slackId!, localMidnight(TRACKING_START_DATE, MISSION_TIME_ZONE), now);
-      if (projects.some((p) => !lapse.has(p))) {
-        return { ok: false, error: "Today's mission needs your time recorded with Lapse: pick only your Lapse recordings." };
+  if (projects.length) {
+    try {
+      const known = new Set(await listProjects(user.slackId!));
+      if (projects.some((p) => !known.has(p))) return { ok: false, error: "One of those isn't one of your Hackatime projects." };
+      // hardware missions: every project picked has to be a Lapse recording
+      if (asks.lapse) {
+        const lapse = await lapseProjects(user.slackId!, localMidnight(TRACKING_START_DATE, MISSION_TIME_ZONE), now);
+        if (projects.some((p) => !lapse.has(p))) {
+          return { ok: false, error: "Today's mission needs your time recorded with Lapse: pick only your Lapse recordings." };
+        }
       }
+      seconds = await secondsBetween(user.slackId!, projects, window.start, now < submitsUntil(window) ? now : submitsUntil(window));
+    } catch (error) {
+      if (error instanceof HackatimeError) return { ok: false, error: error.message };
+      throw error;
     }
-    seconds = await secondsBetween(user.slackId!, projects, window.start, now < submitsUntil(window) ? now : submitsUntil(window));
-  } catch (error) {
-    if (error instanceof HackatimeError) return { ok: false, error: error.message };
-    throw error;
   }
-  if (seconds < HACKATIME_MIN_MINUTES * 60) {
+  if (!skipTime && seconds < HACKATIME_MIN_MINUTES * 60) {
     return {
       ok: false,
       error: asks.lapse
@@ -255,8 +405,14 @@ export async function submitMission(
     description,
     hackatimeProjects: projects,
     hackatimeSeconds: seconds,
+    timeWaiver: skipTime ? waiver!.reason : null,
     guideFeedback,
     twist: asks.twist ? twist : null,
+    guideTrack: asks.track ? guideTrack : null,
+    botFeatures: asks.slackBot ? botFeatures : null,
+    botLink: asks.slackBot ? botLink : null,
+    onNest: asks.slackBot ? onNest === 'yes' : null,
+    featureCheck: asks.slackBot ? featureCheck : null,
     status: 'in_review' as const,
     ariError: null,
     reviewNote: null,
@@ -275,6 +431,8 @@ export async function submitMission(
       .returning({ id: submissions.id });
     if (!row) return { ok: false, error: "You've already sent this mission." };
     id = row.id;
+    // sent again after "Undo ship": the saved answers aren't needed now
+    await db.delete(submissionDrafts).where(and(eq(submissionDrafts.userId, user.id), eq(submissionDrafts.day, mission.day)));
   }
 
   // the files go with it (before Ari clones its repo); any it had before

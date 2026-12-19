@@ -177,45 +177,26 @@ export async function projectOptions(slackId: string, since: Date, start: Date, 
     .sort((a, b) => (b.lastActive ? Date.parse(b.lastActive) : 0) - (a.lastActive ? Date.parse(a.lastActive) : 0));
 }
 
-/** Seconds coded in these projects between `start` and `end`. */
+/**
+ * Seconds coded in these projects between `start` and `end`: each project's
+ * own time, added up, exactly as the picker shows it. Not Hackatime's
+ * project filters (the admin API's project_time, the stats API's
+ * filter_by_project): those miss names they don't match as typed, such as
+ * one with a comma in it ("Trust Me, it Flaps") or two spaces in a row
+ * ("Slack-bot  day 4"), and answered 0m for time the picker showed.
+ */
 export async function secondsBetween(
   slackId: string,
   projects: string[],
   start: Date,
   end: Date,
 ): Promise<number> {
-  if (!projects.length) return 0;
-  // Hackatime's project filters are comma-separated, so a name with a comma
-  // in it ("Trust Me, it Flaps") would be split and match nothing: add up
-  // each project's own time instead, as the picker shows it
-  if (projects.some((p) => p.includes(','))) {
-    if (end <= start) return 0;
-    const picked = new Set(projects);
-    const total = (await details(slackId, start, end))
-      .filter((p) => picked.has(p.name))
-      .reduce((sum, p) => sum + (p.total_seconds ?? 0), 0);
-    return Math.round(total);
-  }
-  const id = await accountId(slackId);
-  if (id) {
-    if (end <= start) return 0;
-    const body = await admin<{ total_seconds: number }>('user/project_time', {
-      id: String(id),
-      projects: projects.join(','),
-      start_date: epoch(start),
-      end_date: epoch(end),
-    });
-    if (!body) throw new HackatimeError(NOT_FOUND);
-    return Math.round(body.total_seconds ?? 0);
-  }
-  const body = await get<{ total_seconds: number }>(`${encodeURIComponent(slackId)}/stats`, {
-    start_date: start.toISOString(),
-    end_date: end.toISOString(),
-    filter_by_project: projects.join(','),
-    total_seconds: 'true',
-    boundary_aware: 'true',
-  });
-  return Math.round(body.total_seconds ?? 0);
+  if (!projects.length || end <= start) return 0;
+  const picked = new Set(projects);
+  const total = (await details(slackId, start, end))
+    .filter((p) => picked.has(p.name))
+    .reduce((sum, p) => sum + (p.total_seconds ?? 0), 0);
+  return Math.round(total);
 }
 
 /** "1h 25m" */

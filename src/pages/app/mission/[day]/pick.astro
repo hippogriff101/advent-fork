@@ -1,0 +1,63 @@
+---
+// A mission with two versions of its guide (the expert guide is filled in at
+// /admin): the page people see first, to pick one. Just a card for each
+// version (picture, short description, button); the button opens the
+// mission with that version's guide (/app/mission/N?guide=beginner|expert).
+// Missions with one guide skip this page.
+import { eq } from 'drizzle-orm';
+import Platform from '../../../../layouts/Platform.astro';
+import { db, missions } from '../../../../db';
+import { renderGuide } from '../../../../lib/missions';
+import { missionWindow, windowState } from '../../../../lib/schedule';
+import { findSubmission } from '../../../../lib/submissions';
+
+export const prerender = false;
+
+const user = Astro.locals.user!;
+const day = Number(Astro.params.day);
+const [mission] = Number.isInteger(day) ? await db.select().from(missions).where(eq(missions.day, day)).limit(1) : [];
+if (!mission) return Astro.redirect('/app/');
+if (!mission.expertGuide.trim()) return Astro.redirect(`/app/mission/${day}/`);
+
+// the same rules as the mission page: hidden until it opens (admins can
+// always look), and people who sent a project can come back to it
+const state = windowState(missionWindow(mission.date));
+const submission = await findSubmission(user.id, day);
+if (!Astro.locals.isAdmin && !submission && (!mission.published || state === 'upcoming')) {
+  return Astro.redirect('/app/');
+}
+
+const cards = (['beginner', 'expert'] as const).map((version) => ({
+  href: `/app/mission/${day}/?guide=${version}`,
+  name: version === 'expert' ? 'Expert guide' : 'Beginner guide',
+  image: version === 'expert' ? mission.expertImage : mission.beginnerImage,
+  blurb: version === 'expert' ? mission.expertBlurb : mission.beginnerBlurb,
+}));
+---
+<Platform title={`Day ${day}`} mission>
+  {state === 'closed' && (
+    <p class="closed-banner">
+      <span>Submissions for Day {day} of Advent are closed! <a href="/app/" data-cover>Return to the calendar</a> to view today's mission.</span>
+    </p>
+  )}
+
+  <Fragment slot="left">
+    <a class="mission-back" href="/app/" data-cover>&lt; Back to Calendar</a>
+  </Fragment>
+
+  <div class="mission mission-choose">
+    {!mission.published && <p class="mission-note">Not published yet: only admins can see this</p>}
+    <div class="mission-choose-head">
+      <h1>Pick your guide!</h1>
+      <p>Don't worry, you can switch at any time :)</p>
+    </div>
+    <div class="mission-versions">
+      {cards.map((card) => (
+        <div class="mission-version">
+          {card.image && <img class="mission-version-image" src={card.image} alt="" />}
+          <div class="mission-version-text" set:html={renderGuide(card.blurb)} />
+        <a class="mission-button" href={card.href} data-cover>{card.name} -&gt;</a>        </div>
+      ))}
+    </div>
+  </div>
+</Platform>

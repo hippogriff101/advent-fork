@@ -18,7 +18,7 @@ const canEdit = Astro.locals.isAdmin;   // the Clubs Team can't change the team
 let error: string | null = null;
 
 if (Astro.request.method === 'POST') {
-  if (!canEdit) return new Response('Not found', { status: 404 });
+  if (!canEdit) return new Response(null, { status: 404 });   // empty: Astro shows the 404 page
   const form = await Astro.request.formData();
   const slackId = String(form.get('slack_id') ?? '').trim().toUpperCase();
   if (form.get('action') === 'remove') {

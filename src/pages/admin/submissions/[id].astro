@@ -70,10 +70,33 @@ const ariHref = s.ariId ? ariUrl(s.ariId) : null;
         <h2>What they made</h2>
         <p class="description">{s.description}</p>
       </section>
+      {s.guideTrack && (
+        <section class="card">
+          <h2>Guide they followed</h2>
+          <p>{s.guideTrack === 'beginner' ? 'Beginner' : s.guideTrack === 'expert' ? 'Expert' : `Other: ${s.guideTrack}`}</p>
+        </section>
+      )}
       {s.twist && (
         <section class="card">
           <h2>What they made their own</h2>
           <p class="quote">{s.twist}</p>
+        </section>
+      )}
+      {s.botFeatures && (
+        <section class="card">
+          <h2>Their bot's extra features</h2>
+          {s.botLink && <p>Their bot: <a href={s.botLink.startsWith('https://') ? s.botLink : undefined} target="_blank" rel="noopener">{s.botLink}</a></p>}
+          {s.onNest !== null && <p>Hosted on Nest: <strong>{s.onNest ? 'yes (Nest sticker)' : 'no'}</strong></p>}
+          <p class="quote">{s.botFeatures}</p>
+          {s.featureCheck && (
+            <p class="muted">
+              Feature check: <strong>{s.featureCheck.status}</strong>.
+              {s.featureCheck.status !== 'pass' && <Fragment> {s.featureCheck.reason}</Fragment>}
+              {s.featureCheck.status !== 'pass' && s.featureCheck.features?.some((f) => f.confirmed) && (
+                <Fragment> Found: {s.featureCheck.features.filter((f) => f.confirmed).map((f) => `${f.name} (${f.file})`).join('; ')}.</Fragment>
+              )}
+            </p>
+          )}
         </section>
       )}
       {s.guideFeedback && (
@@ -115,6 +138,7 @@ const ariHref = s.ariId ? ariUrl(s.ariId) : null;
         <h2>Hackatime</h2>
         <dl class="facts">
           <dt>Time</dt><dd><strong>{formatDuration(s.hackatimeSeconds)}</strong></dd>
+          {s.timeWaiver && <Fragment><dt>Waived</dt><dd>Time check waived: {s.timeWaiver}</dd></Fragment>}
           <dt>Projects</dt><dd>{s.hackatimeProjects.join(', ')}</dd>
           <dt>Window</dt><dd>{formatEt(s.windowStart)} – {formatEt(s.windowEnd)}</dd>
           <dt>Sent</dt><dd>{formatEt(s.submittedAt)}</dd>

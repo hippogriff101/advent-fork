@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "autoupdate": false,
+  "snapshot": false,
+  "lsp": false,
+  "formatter": false,
+  "mcp": {},
+  "plugin": [],
+  "instructions": [],
+  "enabled_providers": ["openrouter"],
+  "permission": {
+    "*": "deny",
+    "read": "allow",
+    "grep": "allow",
+    "glob": "allow",
+    "list": "allow",
+    "edit": "deny",
+    "bash": "deny",
+    "webfetch": "deny",
+    "websearch": "deny",
+    "task": "deny",
+    "todowrite": "deny",
+    "skill": "deny",
+    "external_directory": "deny"
+  }
+}

@@ -92,6 +92,7 @@ const now = Date.now();
                 </td>
                 <td class="num">
                   {formatDuration(s.hackatimeSeconds)}
+                  {s.timeWaiver && <div class="muted" title={s.timeWaiver}>time waived</div>}
                   <div class="muted" title={s.hackatimeProjects.join(', ')}>{s.hackatimeProjects.length} project{s.hackatimeProjects.length === 1 ? '' : 's'}</div>
                 </td>
                 <td><span title={formatEt(s.submittedAt)}>{ago(s.submittedAt, now)}</span><div class="muted">{formatEt(s.submittedAt)}</div></td>

@@ -12,8 +12,8 @@ import { eq } from 'drizzle-orm';
 import Platform from '../../../layouts/Platform.astro';
 import { db, missions } from '../../../db';
 import { guideSections, renderGuide } from '../../../lib/missions';
-import { missionWindow, windowState } from '../../../lib/schedule';
-import { canSubmit, findSubmission } from '../../../lib/submissions';
+import { acceptingSubmissions, hasExtraGrace, missionWindow, windowState } from '../../../lib/schedule';
+import { canSubmit, findSubmission, findTimeWaiver } from '../../../lib/submissions';
 
 export const prerender = false;
 
@@ -31,13 +31,31 @@ if (!Astro.locals.isAdmin && !submission && (!mission.published || state === 'up
   return Astro.redirect('/app/');
 }
 
-const sections = guideSections(mission.guide);
+// Two versions: when the expert guide is filled in at /admin, people first
+// pick one on /app/mission/N/pick (a card each), which brings them here with
+// ?guide=beginner or ?guide=expert. A button under "Back to Calendar"
+// switches to the other version.
+const versioned = mission.expertGuide.trim() !== '';
+const picked = Astro.url.searchParams.get('guide');
+if (versioned && picked !== 'beginner' && picked !== 'expert') {
+  return Astro.redirect(`/app/mission/${day}/pick`);
+}
+const version = versioned && picked === 'expert' ? 'expert' : 'beginner';
+const otherVersion = version === 'expert' ? 'beginner' : 'expert';
+const sections = guideSections(version === 'expert' ? mission.expertGuide : mission.guide);
+// the expert version's own overview text (empty = the same as the beginner one)
+const expertOr = (own: string, shared: string) => (version === 'expert' && own.trim() ? own : shared);
+const description = expertOr(mission.expertDescription, mission.description);
+const expertText = expertOr(mission.expertExpertText, mission.expertText);
+const imageUrl = expertOr(mission.expertImageUrl, mission.imageUrl);
 
 // the Submit buttons go to the submit page while you can send your project,
 // and once you have (to see how the review is going); otherwise they're
 // greyed out (from midnight: the quiet grace after it, src/lib/schedule.ts,
 // is only for someone already on the submit page)
-const submitOpen = (state !== 'closed' && !canSubmit(user, mission, submission)) || !!submission;
+// (an admin's "late" waiver keeps them on for that person after it closes)
+const waiver = await findTimeWaiver(user.id, day);
+const submitOpen = ((state !== 'closed' || hasExtraGrace(window) || !!waiver?.late) && !canSubmit(user, mission, submission, waiver)) || !!submission;
 const submitHref = `/app/mission/${day}/submit`;
 
 // next to the day: "Shipped!" once you've sent your project; otherwise a
@@ -50,7 +68,7 @@ const countdown =
   : state === 'upcoming' ? { label: 'Opens in', until: window.start.toISOString() }
   : null;
 
-const requirements = mission.requirements
+const requirements = expertOr(mission.expertRequirements, mission.requirements)
   .split('\n')
   .map((line) => line.replace(/^\s*[-*•]\s*/, '').trim())
   .filter(Boolean);
@@ -68,6 +86,7 @@ const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/us
   <!-- ===== LEFT: back to the calendar + this mission's navigation ===== -->
   <Fragment slot="left">
     <a class="mission-back" href="/app/" data-cover>&lt; Back to Calendar</a>
+    {versioned && <a class="mission-back mission-switch" href={`?guide=${otherVersion}`} data-cover>Switch to {otherVersion}</a>}
 
     <!-- narrow windows (like half the screen): the navigation folds into a
          dropdown, opened with this button (it shows the section you're on).
@@ -107,7 +126,7 @@ const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/us
         {countdown ? (
           <span class="mission-time" data-until={countdown.until}>{countdown.label} <span>--:--:--</span></span>
         ) : (
-          <span class="mission-time">{shipped ? 'Shipped!' : 'Shipping closed'}</span>
+          <span class="mission-time">{shipped ? 'Shipped!' : hasExtraGrace(window) && acceptingSubmissions(window) ? 'EXTENDED FOR ONE HOUR' : 'Shipping closed'}</span>
         )}
         {!mission.published && <span class="mission-note">Not published yet: only admins can see this</span>}
       </div>
@@ -116,9 +135,9 @@ const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/us
         <div class="mission-top">
           <div class="mission-intro">
             <h1>{mission.title}</h1>
-            <div class="mission-description" set:html={renderGuide(mission.description)} />
+            <div class="mission-description" set:html={renderGuide(description)} />
           </div>
-          {mission.imageUrl && <img class="mission-image" src={mission.imageUrl} alt="">}
+          {imageUrl && <img class="mission-image" src={imageUrl} alt="">}
         </div>
         {author && (
           <p class="mission-author">
@@ -129,8 +148,8 @@ const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/us
 
       <div class="mission-row">
         <div class="mission-expert">
-          <h2>Already an expert?</h2>
-          <div set:html={renderGuide(mission.expertText)} />
+          <h2>{version === 'expert' ? 'Still an expert?' : 'Already an expert?'}</h2>
+          <div set:html={renderGuide(expertText)} />
         </div>
         <div class="mission-reqs">
           <h2>Requirements:</h2>

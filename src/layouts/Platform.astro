@@ -37,11 +37,20 @@ const { title, current, mission = false } = Astro.props;
 // the next 3 community events, from our Luma calendar
 const events = await communityEvents(3);
 
+// someone's real name, or just their first name if the whole name wouldn't
+// fit in the profile block (about 16 letters do)
+function realName(name: string | null) {
+  const whole = name?.trim().replace(/\s+/g, ' ');
+  if (!whole) return null;
+  return [...whole].length <= 16 ? whole : whole.split(' ')[0];
+}
+
 // the signed-in user (platform pages always have one: see src/middleware.ts)
 const me = Astro.locals.user!;
 const user = {
-  // their Slack username, never their real name
-  name: (me.slackId && (await slackUsername(me.slackId))) || 'you',
+  // their Slack username; if they haven't set one, their own name from
+  // Hack Club Auth (only they see this block)
+  name: (me.slackId && (await slackUsername(me.slackId))) || realName(me.name) || 'you',
   avatar: me.slackId ? slackAvatar(me.slackId) : '/assets/snowman-240.webp',
 };
 
@@ -68,6 +77,12 @@ const menu = [
   // the Clubs Team: /admin/clubs only
   ...(Astro.locals.isClubsTeam ? [{ id: 'admin', label: 'Clubs admin', href: '/admin/clubs/' }] : []),
 ];
+// Settings remembers the page you opened it from, so its back button takes
+// you back there (not on the settings page itself: keep the one it has)
+const here = Astro.url.pathname;
+const settingsHref = here.startsWith('/app/settings')
+  ? `/app/settings/${Astro.url.search}`
+  : `/app/settings/?from=${encodeURIComponent(here)}`;
 ---
 <!DOCTYPE html>
 <html lang="en">
@@ -200,7 +215,7 @@ const menu = [
         </svg>
         <!-- along the bottom right: which Slack messages you get, and log out -->
         <div class="profile-actions">
-          <a class="profile-action profile-settings" href="/app/settings/">
+          <a class="profile-action profile-settings" href={settingsHref}>
             <!-- a gear: the dashed ring is the teeth (8 of them) -->
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="5" stroke-dasharray="3.1416 3.1416"/>

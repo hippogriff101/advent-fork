@@ -9,9 +9,10 @@ import Platform from '../../../../layouts/Platform.astro';
 import { db, missions, modelFiles } from '../../../../db';
 import { formatDuration, HackatimeError, projectOptions, type ProjectOption } from '../../../../lib/hackatime';
 import { MAX_MODEL_FILES, MODEL_EXTENSIONS, SOURCE_EXTENSIONS } from '../../../../lib/modelFiles';
-import { localMidnight, missionWindow, MISSION_TIME_ZONE, submitsUntil, TRACKING_START_DATE, windowState } from '../../../../lib/schedule';
-import { canSubmit, findSubmission, formFor, MAX_ONSHAPE_LINKS, submitMission } from '../../../../lib/submissions';
+import { acceptingSubmissions, hasExtraGrace, localMidnight, missionWindow, MISSION_TIME_ZONE, submitsUntil, TRACKING_START_DATE, windowState } from '../../../../lib/schedule';
+import { canSubmit, canUndo, findDraft, findSubmission, findTimeWaiver, formFor, MAX_ONSHAPE_LINKS, submitMission, undoSubmission } from '../../../../lib/submissions';
 import { addressShared } from '../../../../lib/hca';
+import { guideSections } from '../../../../lib/missions';
 
 export const prerender = false;
 
@@ -29,7 +30,9 @@ if (!Astro.locals.isAdmin && !submission && (!mission.published || state === 'up
 }
 
 let error: string | null = null;
+let errorFromChecks = false;   // it's a pre-ship check: the page's own check replaces it
 let posted: FormData | null = null;   // what was just sent, if it was
+let undoError: string | null = null;  // why "Undo ship" didn't work
 // sending a project needs their address (Hack Club Auth's address scope),
 // like Fallen, so prizes can be shipped. It's asked for when they press
 // Submit, not before: the page saves what they've filled in, sends them to
@@ -39,20 +42,47 @@ const addressUrl = addressShared(user)
   ? null
   : `/auth/login?${new URLSearchParams({ address: '1', return_to: `/app/mission/${day}/submit` })}`;
 if (Astro.request.method === 'POST') {
-  // without the page's script (it goes there before sending): straight there
-  if (addressUrl && !canSubmit(user, mission, submission)) return Astro.redirect(addressUrl, 303);
-  posted = await Astro.request.formData();
-  const result = await submitMission(user, mission, submission, posted);
-  // after sending, load the page again so refreshing doesn't send it twice
-  if (result.ok) return Astro.redirect(`/app/mission/${day}/submit`, 303);
-  error = result.error;
+  const form = await Astro.request.formData();
+  if (form.get('action') === 'undo') {
+    // "Undo ship": taken back out of review, its answers kept for the form
+    const result = await undoSubmission(user, mission, submission);
+    if (result.ok) return Astro.redirect(`/app/mission/${day}/submit`, 303);
+    undoError = result.error;
+  } else {
+    // without the page's script (it goes there before sending): straight there
+    if (addressUrl && !canSubmit(user, mission, submission, await findTimeWaiver(user.id, day))) return Astro.redirect(addressUrl, 303);
+    posted = form;
+    const result = await submitMission(user, mission, submission, posted);
+    // after sending, load the page again so refreshing doesn't send it twice
+    if (result.ok) return Astro.redirect(`/app/mission/${day}/submit`, 303);
+    error = result.error;
+    errorFromChecks = result.fromChecks === true;
+  }
 }
+// "Undo ship" is offered until the mission closes, while it's waiting for review
+const undoable = !canUndo(user, mission, submission);
+// what they'd sent before they took it back, if they did: the form starts from it
+const draft = submission ? null : await findDraft(user.id, day);
 
+// an admin's waiver for them on this day (at /admin/missions/N): of the
+// time check, and/or of the deadline
+const waiver = await findTimeWaiver(user.id, day);
+const skipTime = Boolean(waiver?.skipTime);
 // why you can't send it (closed, already sent...), or null if you can
-const blocked = canSubmit(user, mission, submission);
+const blocked = canSubmit(user, mission, submission, waiver);
 // what this mission's form asks for (CAD missions are ticked at /admin)
 const asks = formFor(mission);
+// Slack bot missions: picking "No" for Nest shows a nudge, linking to the
+// guide's Nest part (a "## Hack Club Nest..." heading) when it has one
+const nestGuideHref = (() => {
+  if (!asks.slackBot) return null;
+  const part = guideSections(mission.guide)
+    .flatMap((section) => section.parts)
+    .find((p) => /^hack club nest/i.test(p.title));
+  return `/app/mission/${day}/${part ? `#${part.id}` : ''}`;
+})();
 let projects: ProjectOption[] = [];
+let hackatimeError: string | null = null;   // for the picker's Refresh button
 if (!blocked) {
   try {
     const now = new Date();
@@ -63,28 +93,37 @@ if (!blocked) {
     if (asks.lapse) projects = projects.filter((p) => p.lapse);
   } catch (e) {
     if (!(e instanceof HackatimeError)) throw e;
+    hackatimeError = e.message;
     error ??= e.message;
   }
 }
 
 // what's filled in: what you just typed if it didn't go through, or what
-// you sent before (when sending it again after "changes"). Your GitHub
-// username is remembered from your last submission.
+// you sent before (when sending it again after "changes", or after taking
+// it back with "Undo ship"). Your GitHub username is remembered from your
+// last submission.
 const was = (name: string, before: string | null | undefined) => String(posted?.get(name) ?? before ?? '');
+const prev = submission ?? draft;
 const fill = {
-  codeUrl: was('codeUrl', submission?.codeUrl),
-  demoUrl: was('demoUrl', submission?.demoUrl),
+  codeUrl: was('codeUrl', prev?.codeUrl),
+  demoUrl: was('demoUrl', prev?.demoUrl),
   // one row per Onshape document (always at least one, empty to start)
-  sourceUrls: ((posted ? posted.getAll('sourceUrl').map(String).filter((v) => v.trim()) : submission?.sourceUrls) ?? [])
+  sourceUrls: ((posted ? posted.getAll('sourceUrl').map(String).filter((v) => v.trim()) : prev?.sourceUrls) ?? [])
     .slice(0, MAX_ONSHAPE_LINKS),
   // did they use Onshape: what they picked, or (sent before) whether there's a share link
-  usedOnshape: was('usedOnshape', submission ? (submission.sourceUrls.length ? 'yes' : 'no') : ''),
-  description: was('description', submission?.description),
-  screenshotUrl: was('screenshotUrl', submission?.screenshotUrl),
-  projects: posted ? posted.getAll('hackatimeProjects').map(String) : (submission?.hackatimeProjects ?? []),
+  usedOnshape: was('usedOnshape', prev ? (prev.sourceUrls.length ? 'yes' : 'no') : ''),
+  description: was('description', prev?.description),
+  screenshotUrl: was('screenshotUrl', prev?.screenshotUrl),
+  projects: posted ? posted.getAll('hackatimeProjects').map(String) : (prev?.hackatimeProjects ?? []),
   githubUsername: was('githubUsername', user.githubUsername),
-  guideFeedback: was('guideFeedback', submission?.guideFeedback),
-  twist: was('twist', submission?.twist),
+  guideFeedback: was('guideFeedback', prev?.guideFeedback),
+  twist: was('twist', prev?.twist),
+  // which guide: beginner / expert, or Other with what they typed
+  guideTrack: was('guideTrack', prev?.guideTrack == null ? '' : ['beginner', 'expert'].includes(prev.guideTrack) ? prev.guideTrack : 'other'),
+  guideTrackOther: was('guideTrackOther', prev?.guideTrack && !['beginner', 'expert'].includes(prev.guideTrack) ? prev.guideTrack : ''),
+  botFeatures: was('botFeatures', prev?.botFeatures),
+  botLink: was('botLink', prev?.botLink),
+  onNest: was('onNest', prev?.onNest == null ? '' : prev.onNest ? 'yes' : 'no'),
 };
 
 // the picker: what you picked first, then most recently worked on
@@ -107,7 +146,9 @@ const fileIds = posted
   ? posted.getAll('modelFiles').map(String).filter(Boolean)
   : submission && asks.models
     ? (await db.select({ id: modelFiles.id }).from(modelFiles).where(eq(modelFiles.submissionId, submission.id))).map((f) => f.id)
-    : [];
+    : draft && asks.models
+      ? draft.modelFileIds
+      : [];
 const files = fileIds.length
   ? await db
       .select({ id: modelFiles.id, name: modelFiles.name, size: modelFiles.size })
@@ -148,7 +189,7 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
       {countdown ? (
         <span class="mission-time" data-until={countdown}>Submissions close in <span>--:--:--</span></span>
       ) : (
-        <span class="mission-time">{submission ? 'Shipped!' : 'Shipping closed'}</span>
+        <span class="mission-time">{submission ? 'Shipped!' : hasExtraGrace(window) && acceptingSubmissions(window) ? 'EXTENDED FOR ONE HOUR' : waiver?.late && !blocked ? 'Open for you' : 'Shipping closed'}</span>
       )}
     </div>
 
@@ -176,16 +217,39 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
                   <li><a href={url} target="_blank" rel="noopener">{submission.sourceUrls.length > 1 ? `Onshape document ${i + 1}` : 'Your source files'}</a></li>
                 ))}
                 {asks.models && files.length > 0 && <li>{files.length === 1 ? '1 design file' : `${files.length} design files`}: {files.map((f) => f.name).join(', ')}</li>}
-                <li>{formatDuration(submission.hackatimeSeconds)} {asks.lapse ? 'recorded on Lapse' : 'on Hackatime'}</li>
+                {submission.timeWaiver && !submission.hackatimeSeconds
+                  ? <li>Time check waived by an organizer</li>
+                  : <li>{formatDuration(submission.hackatimeSeconds)} {asks.lapse ? 'recorded on Lapse' : 'on Hackatime'}</li>}
               </ul>
             </div>
+            {/* take it back and send it again, until the mission closes */}
+            {undoable && (
+              <form class="submit-undo" method="post" onsubmit="return confirm('Take this ship back? You can send it again until the mission closes, and we\'ll keep what you filled in.')">
+                <input type="hidden" name="action" value="undo">
+                <p>
+                  {asks.slackBot && submission.onNest === false
+                    ? <Fragment>Moved your bot to <a href="https://hackclub.app" target="_blank" rel="noopener">Nest</a>? Undo this ship and send it again with "Yes" for Nest to get the sticker. </Fragment>
+                    : <Fragment>Want to change something? </Fragment>}
+                  You can undo it and send it again until <strong>{closesAt} your time</strong>. We'll keep everything you filled in.
+                </p>
+                <button type="submit" class="submit-undo-button">Undo ship</button>
+              </form>
+            )}
+            {undoError && <p class="submit-error" role="alert">{undoError}</p>}
           </section>
+        )}
+
+        {/* taken back with "Undo ship": what they'd sent is filled in below */}
+        {draft && !blocked && (
+          <p class="submit-note">We've filled in what you sent before. Change what you need and submit it again.</p>
         )}
 
         {/* how much time you need (only while you can still send it) */}
         {!blocked && (
           <p class="submit-intro">
-            {asks.lapse
+            {skipTime
+              ? <Fragment>An organizer has let you submit this one without the time check, so picking {asks.lapse ? 'Lapse recordings' : 'Hackatime projects'} below is optional.</Fragment>
+              : asks.lapse
               ? <Fragment>To submit, you need at least {HACKATIME_MIN_MINUTES} minutes recorded on <a href="https://lapse.hackclub.com" target="_blank" rel="noopener">Lapse</a> today: this mission's time only counts from Lapse recordings.</Fragment>
               : <Fragment>To submit, you need at least {HACKATIME_MIN_MINUTES} minutes on Hackatime today.</Fragment>}
           </p>
@@ -197,13 +261,21 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
           !submission && <p class="submit-note">{blocked}</p>
         ) : (
           <form class="submit-form" method="post" data-day={day} data-address-url={addressUrl ?? undefined}>
-            {error && <p class="submit-error" role="alert">{error}</p>}
+            {error && <p class="submit-error" role="alert" data-check-error={errorFromChecks ? '' : undefined}>{error}</p>}
 
             {/* the links: CAD missions ask for a Printables link instead */}
-            {asks.playable && (
+            {asks.playable && !asks.slackBot && (
               <label class="submit-field">
                 <span>Playable URL (this must be a live, deployed link to the website) <span class="req">*</span></span>
                 <input name="demoUrl" type="url" required placeholder="https://you.github.io/project" value={fill.demoUrl}>
+              </label>
+            )}
+            {/* Slack bot missions: the demo is the public channel the bot lives in */}
+            {asks.slackBot && (
+              <label class="submit-field">
+                <span>Your Slack channel (public, with your bot set up in it) <span class="req">*</span></span>
+                <small class="submit-hint">In Slack, right-click your channel, then Copy → Copy link.</small>
+                <input name="demoUrl" type="url" required placeholder="https://hackclub.slack.com/archives/C0123456789" value={fill.demoUrl}>
               </label>
             )}
             {asks.repo && (
@@ -214,15 +286,47 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
             )}
             {/* hardware missions: the pre-ship checks on that repo (src/lib/shipChecks.ts),
                 run as soon as the link is in. Sending the form runs them again */}
-            {asks.repo && asks.lapse && (
-              <section class="ship-checks" data-ship-checks aria-live="polite">
+            {asks.repo && (asks.lapse || asks.slackBot) && (
+              <section class="ship-checks" id="ship-checks" data-ship-checks data-slack-bot={asks.slackBot ? '' : undefined} aria-live="polite">
                 <div class="ship-checks-head">
                   <h2>Pre-ship checks</h2>
-                  <button type="button" class="ship-checks-run" data-ship-checks-run>Check my repo</button>
+                  <button type="button" class="ship-checks-run" data-ship-checks-run>{asks.slackBot ? 'Check my bot' : 'Check my repo'}</button>
                 </div>
-                <p class="ship-checks-status" data-ship-checks-status>Paste your GitHub repo link above and we'll check it has everything.</p>
+                {/* Slack bot missions: their 2 extra features, which the checker
+                    looks for in their code (it's part of the form, and goes to reviewers) */}
+                {asks.slackBot && (
+                  <label class="submit-field ship-checks-features">
+                    <span>Your bot's link <span class="req">*</span></span>
+                    <small class="submit-hint">On <a href="https://api.slack.com/apps" target="_blank" rel="noopener">api.slack.com/apps</a>, open your app and copy the page's address. Bot runs on a user account (a selfbot)? Paste that account's Slack profile link instead.</small>
+                    <input name="botLink" type="url" required placeholder="https://api.slack.com/apps/A0123456789" value={fill.botLink}>
+                  </label>
+                )}
+                {asks.slackBot && (
+                  <label class="submit-field">
+                    <span>Your bot's 2 (or more) extra features <span class="req">*</span></span>
+                    <small class="submit-hint">What does your bot do beyond welcoming people? List em out!</small>
+                    <textarea name="botFeatures" required minlength="40" maxlength="1500" rows="4" placeholder="1. /roll: a slash command that rolls a dice and posts the result.&#10;2. It DMs people who join with a list of my favourite channels.">{fill.botFeatures}</textarea>
+                  </label>
+                )}
+                <p class="ship-checks-status" data-ship-checks-status>{asks.slackBot ? "Add your repo, your channel and your features, then press Check my bot." : "Paste your GitHub repo link above and we'll check it has everything."}</p>
                 <ul class="ship-checks-list" data-ship-checks-list></ul>
               </section>
+            )}
+            {/* Slack bot missions: Nest-hosted bots get a Nest sticker */}
+            {asks.slackBot && (
+              <fieldset class="submit-field">
+                <legend>Is this hosted on Hack Club's Nest? <span class="req">*</span></legend>
+                <small class="submit-hint">You will get a free <a href="https://hackclub.app" target="_blank" rel="noopener">Nest</a> sticker if it is! It's a free Linux server from Hack Club.</small>
+                <div class="submit-choice">
+                  <label><input type="radio" name="onNest" value="yes" required checked={fill.onNest === 'yes'}> Yes</label>
+                  <label><input type="radio" name="onNest" value="no" checked={fill.onNest === 'no'}> No</label>
+                </div>
+                {/* shown when "No" is picked (platform.css): it doesn't stop them sending it */}
+                <p class="nest-nudge">
+                  Do you really not want to use Nest? It's very simple and you get a bonus sticker!
+                  {nestGuideHref && <a href={nestGuideHref} target="_blank" rel="noopener">See how in the guide -&gt;</a>}
+                </p>
+              </fieldset>
             )}
             {!asks.repo && (
               <label class="submit-field">
@@ -285,6 +389,20 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
               <textarea name="description" required minlength="20" maxlength="2000" rows="5" placeholder="tell us about what you made! what did you learn, what was tricky?">{fill.description}</textarea>
             </label>
 
+            {/* missions with two versions of the guide: which one they followed */}
+            {asks.track && (
+              <fieldset class="submit-field">
+                <legend>Which guide did you follow? <span class="req">*</span></legend>
+                <div class="submit-choice">
+                  <label><input type="radio" name="guideTrack" value="beginner" required checked={fill.guideTrack === 'beginner'}> Beginner</label>
+                  <label><input type="radio" name="guideTrack" value="expert" checked={fill.guideTrack === 'expert'}> Expert</label>
+                  <label><input type="radio" name="guideTrack" value="other" checked={fill.guideTrack === 'other'}> Other</label>
+                </div>
+                {/* shown when "Other" is picked (platform.css) */}
+                <input class="track-other" type="text" name="guideTrackOther" maxlength="200" placeholder="what did you do instead?" value={fill.guideTrackOther}>
+              </fieldset>
+            )}
+
             {/* guided missions (ticked at /admin): a copy of the tutorial isn't approved */}
             {asks.twist && (
               <label class="submit-field">
@@ -309,9 +427,18 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
             {/* the time: Hackatime (Lapse recordings show up there too; on
                 hardware missions, only Lapse recordings are listed) */}
             <fieldset class="submit-field">
-              <legend>{asks.lapse ? 'Lapse Recording(s)' : 'Hackatime Project Name(s)'} <span class="req">*</span></legend>
+              {/* Refresh: loads this box again (new time from Hackatime) without
+                  reloading the page, so nothing else you've filled in is lost */}
+              <legend class="picker-legend">
+                <span>{asks.lapse ? 'Lapse Recording(s)' : 'Hackatime Project Name(s)'} {skipTime ? <span class="muted">(optional)</span> : <span class="req">*</span>}</span>
+                <button type="button" class="picker-refresh" data-picker-refresh aria-label={asks.lapse ? 'Refresh your Lapse time' : 'Refresh your Hackatime time'}>
+                  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  <span data-picker-refresh-text>Refresh</span>
+                </button>
+              </legend>
+              <div data-picker-slot data-error={hackatimeError ?? undefined}>
               {projects.length ? (
-                <div class="picker" data-picker data-min={HACKATIME_MIN_MINUTES * 60}>
+                <div class="picker" data-picker data-min={skipTime ? 0 : HACKATIME_MIN_MINUTES * 60}>
                   {projects.length > 6 && (
                     <input class="picker-search" type="search" placeholder={`Search ${projects.length} projects`} aria-label="Search your Hackatime projects" data-picker-search>
                   )}
@@ -331,7 +458,7 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
                   </ul>
                   <p class="picker-total" aria-live="polite">
                     <span><strong data-picker-total>{formatDuration(pickedSeconds)}</strong> today in what you picked</span>
-                    <span class="picker-need">{HACKATIME_MIN_MINUTES}m minimum</span>
+                    <span class="picker-need">{skipTime ? 'no minimum' : `${HACKATIME_MIN_MINUTES}m minimum`}</span>
                   </p>
                 </div>
               ) : (
@@ -339,6 +466,8 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
                   ? <p class="submit-note">No Lapse recordings yet: record your work with <a href="https://lapse.hackclub.com" target="_blank" rel="noopener">Lapse</a> (it sends your time to Hackatime), then come back here.</p>
                   : <p class="submit-note">No Hackatime projects with time since 13 December yet: set up <a href="https://hackatime.hackclub.com" target="_blank" rel="noopener">Hackatime</a> and start coding!</p>
               )}
+              </div>
+              <span class="upload-status" aria-live="polite" data-picker-status></span>
             </fieldset>
 
             {/* your GitHub username: remembered for next time (not asked on CAD missions) */}
@@ -560,6 +689,58 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
     search?.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
   }
 
+  // The picker's Refresh button: fetch this page again and swap in just the
+  // picker, keeping what's ticked, the search and the scroll, so the rest of
+  // the form (and any uploads) stays as it is
+  function setUpPickerRefresh(form: HTMLFormElement) {
+    const button = form.querySelector<HTMLButtonElement>('[data-picker-refresh]');
+    const slot = form.querySelector<HTMLElement>('[data-picker-slot]');
+    const status = form.querySelector<HTMLElement>('[data-picker-status]');
+    if (!button || !slot || !status) return;
+    const label = button.querySelector<HTMLElement>('[data-picker-refresh-text]')!;
+    let reset: ReturnType<typeof setTimeout> | undefined;
+    button.addEventListener('click', async () => {
+      clearTimeout(reset);
+      button.disabled = true;
+      button.classList.add('is-loading');
+      label.textContent = 'Refreshing…';
+      status.textContent = '';
+      try {
+        const res = await fetch(location.pathname, { headers: { Accept: 'text/html' }, cache: 'no-store' });
+        if (!res.ok || res.redirected) throw new Error();
+        const page = new DOMParser().parseFromString(await res.text(), 'text/html');
+        const fresh = page.querySelector<HTMLElement>('[data-picker-slot]');
+        if (!fresh) throw new Error();
+        if (fresh.dataset.error) throw new Error(fresh.dataset.error);
+
+        // keep what you'd done: ticks (if there was a list), search, scroll
+        const oldBoxes = [...slot.querySelectorAll<HTMLInputElement>('input[name="hackatimeProjects"]')];
+        const ticked = new Set(oldBoxes.filter((b) => b.checked).map((b) => b.value));
+        const search = slot.querySelector<HTMLInputElement>('[data-picker-search]')?.value ?? '';
+        const scroll = slot.querySelector('.picker-list')?.scrollTop ?? 0;
+        if (oldBoxes.length) {
+          fresh.querySelectorAll<HTMLInputElement>('input[name="hackatimeProjects"]').forEach((b) => { b.checked = ticked.has(b.value); });
+        }
+        slot.replaceChildren(...[...fresh.childNodes].map((n) => document.importNode(n, true)));
+        setUpPicker(form);
+        const newSearch = slot.querySelector<HTMLInputElement>('[data-picker-search]');
+        if (newSearch && search) { newSearch.value = search; newSearch.dispatchEvent(new Event('input')); }
+        const list = slot.querySelector('.picker-list');
+        if (list) list.scrollTop = scroll;
+
+        label.textContent = 'Updated';
+        status.textContent = '';
+        reset = setTimeout(() => { label.textContent = 'Refresh'; }, 2000);
+      } catch (e) {
+        label.textContent = 'Refresh';
+        status.textContent = e instanceof Error && e.message ? e.message : "Couldn't refresh. Try again in a moment.";
+      } finally {
+        button.disabled = false;
+        button.classList.remove('is-loading');
+      }
+    });
+  }
+
   // The screenshot: as soon as one is picked, upload it straight to storage,
   // show it in the box, and put its address in the hidden field the form
   // sends. Also the countdown next to the day.
@@ -637,6 +818,7 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
     if (form) setUpModelFiles(form);
     if (form) setUpSource(form);
     if (form) setUpPicker(form);
+    if (form) setUpPickerRefresh(form);
     const file = form?.querySelector<HTMLInputElement>('[data-screenshot]');
     const drop = form?.querySelector<HTMLElement>('.submit-drop');
     const preview = drop?.querySelector('img');
@@ -687,7 +869,16 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
         pass: ['M6.5 12.5l3.5 3.5 7.5-8'],
         warn: ['M12 6.5v6.5', 'M12 17.3v.2'],
         fail: ['M8 8l8 8', 'M16 8l-8 8'],
+        pending: ['M7 12h.2', 'M12 12h.2', 'M17 12h.2'], // three dots
       } as const;
+      // Slack bot missions: the channel and the features go along too, and a
+      // feature check that's still running is asked about again
+      const slackBot = checks.hasAttribute('data-slack-bot');
+      const channelInput = form?.querySelector<HTMLInputElement>('input[name="demoUrl"]');
+      const featuresInput = form?.querySelector<HTMLTextAreaElement>('textarea[name="botFeatures"]');
+      const botLinkInput = form?.querySelector<HTMLInputElement>('input[name="botLink"]');
+      let pollTimer: ReturnType<typeof setTimeout> | undefined;
+      let polls = 0;
       type Check = { label: string; status: keyof typeof icons; detail?: string };
       const svg = 'http://www.w3.org/2000/svg';
       const drawIcon = (status: keyof typeof icons) => {
@@ -701,24 +892,32 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
         return el;
       };
       let asked = '';
-      const check = async () => {
+      const check = async (poll = false) => {
+        clearTimeout(pollTimer);
+        if (!poll) polls = 0;
         const repo = repoInput.value.trim();
         if (!/github\.com\/[^/]+\/[^/]+/.test(repo)) {
           list.replaceChildren();
-          status.textContent = "Paste your GitHub repo link above and we'll check it has everything.";
+          status.textContent = slackBot ? 'Add your GitHub repo link above, then press Check my bot.' : "Paste your GitHub repo link above and we'll check it has everything.";
           return;
         }
-        asked = repo;
+        const request = slackBot
+          ? { repo, day: Number(form!.dataset.day), channel: channelInput?.value.trim() ?? '', features: featuresInput?.value.trim() ?? '', botLink: botLinkInput?.value.trim() ?? '', poll }
+          : { repo, day: Number(form!.dataset.day) };
+        const key = JSON.stringify({ ...request, poll: undefined });
+        asked = key;
         run.disabled = true;
-        status.textContent = 'Checking your repo...';
+        if (!poll) status.textContent = slackBot ? 'Checking your bot... reading your code takes about 20 seconds.' : 'Checking your repo...';
+        // a bot check takes a while: don't leave the last answer up meanwhile
+        if (!poll && slackBot) list.replaceChildren();
         try {
           const res = await fetch('/api/ship-checks', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ repo }),
+            body: JSON.stringify(request),
           });
           const body = (await res.json()) as { checks?: Check[]; error?: string };
-          if (repo !== asked) return; // the link changed while this one was checked
+          if (key !== asked) return; // something changed while this one was checked
           if (!res.ok || !body.checks) throw new Error(body.error ?? "We couldn't check your repo. Try again.");
           list.replaceChildren(
             ...body.checks.map((c) => {
@@ -743,11 +942,38 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
           );
           const fails = body.checks.filter((c) => c.status === 'fail').length;
           const warns = body.checks.filter((c) => c.status === 'warn').length;
-          status.textContent = fails
+          const pending = body.checks.some((c) => c.status === 'pending');
+          // still reading their code: ask again in a few seconds (for up to ~3 minutes)
+          if (pending && polls < 40) {
+            polls++;
+            pollTimer = setTimeout(() => check(true), 4000);
+          }
+          // a Submit that was turned back by these checks left its message
+          // at the top of the form: now this check has the newer answer, so
+          // the message goes (or points down here if something still fails)
+          const stale = form?.querySelector<HTMLElement>('[data-check-error]');
+          if (stale && !pending) {
+            if (fails) {
+              stale.replaceChildren(
+                `Your ${slackBot ? 'bot' : 'repo'} isn't ready to ship yet: `,
+                Object.assign(document.createElement('a'), { href: '#ship-checks', textContent: 'see the pre-ship checks below' }),
+                '.',
+              );
+            } else {
+              stale.remove();
+            }
+          }
+          status.textContent = pending
+            ? polls >= 40
+              ? "This is taking a while. Press Check my bot to try again."
+              : 'Still reading your code...'
+            : fails
             ? `Fix ${fails === 1 ? 'the red one' : `the ${fails} red ones`} before you submit, then check again.`
             : warns
               ? "You can submit! The orange ones aren't required, but reviewers will see them."
-              : 'All good: your repo has everything.';
+              : slackBot
+                ? `All good: your bot is ready to ship!${stale ? ' Press Submit to send it.' : ''}`
+                : `All good: your repo has everything.${stale ? ' Press Submit to send it.' : ''}`;
         } catch (e) {
           list.replaceChildren();
           status.textContent = e instanceof Error ? e.message : "We couldn't check your repo. Try again.";
@@ -755,8 +981,12 @@ const countdown = !submission && state === 'open' ? window.end.toISOString() : n
           run.disabled = false;
         }
       };
-      run.addEventListener('click', check);
-      repoInput.addEventListener('change', check);
+      run.addEventListener('click', () => check());
+      repoInput.addEventListener('change', () => check());
+      // Slack bot missions: checked on the button, or when the channel changes
+      // (the feature check costs money, so typing features doesn't start one)
+      channelInput?.addEventListener('change', () => check());
+      botLinkInput?.addEventListener('change', () => check());
       if (repoInput.value) check();
     }
 

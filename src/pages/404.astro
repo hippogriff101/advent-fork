@@ -1,8 +1,9 @@
 ---
 // The page for any address that doesn't exist. It's prerendered (built
 // once, no signed-in user), and the Node server sends it with a 404 for
-// every unknown path. Routes that answer "Not found" themselves (uploads,
-// git, /admin for non-admins) keep their plain-text reply.
+// every unknown path, and for any page that answers with an empty 404
+// (like /admin for non-admins). Files that answer "Not found" themselves
+// (uploads, git) keep their plain-text reply.
 // style.css gives it the fonts and the striped blue of the landing page.
 import '../styles/style.css';
 ---

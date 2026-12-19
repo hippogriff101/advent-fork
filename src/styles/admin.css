@@ -311,3 +311,20 @@ a.stat:hover { border-color: var(--line-strong); background: #fff; }
 .prize-tier-card > summary h2::before { content: '▾'; display: inline-block; width: 1em; transition: rotate 0.15s ease; }
 .prize-tier-card:not([open]) > summary h2::before { rotate: -90deg; }
 .prize-tier-card:not([open]) > summary { padding-bottom: 4px; }
+
+/* ---------- a mission with two versions (its "Two versions" box ticked) ----------
+   The Beginner and Expert boxes, each with its pick-page card, overview and
+   guide. Unticked: no boxes, no cards, no Expert version, just the fields. */
+.version-box { display: grid; gap: 14px; }
+.version-box h3 { margin: 8px 0 0; }
+.version-card { display: grid; gap: 10px; margin: 0; padding: 12px 14px 14px; border: 1px dashed #d9c2a5; border-radius: 10px; }
+.version-card legend { padding: 0 6px; font-weight: 700; }
+form:not(:has(input[name="twoVersions"]:checked)) :is(.version-title, .version-card, .version-only, .version-expert) { display: none; }
+form:has(input[name="twoVersions"]:checked) .version-box {
+  padding: 16px 18px 20px;
+  border: 2px solid #ecdcc8;
+  border-radius: 12px;
+  background: #fffaf3;
+}
+form:has(input[name="twoVersions"]:checked) .version-expert { border-color: #b7cba9; background: #f7faf3; }   /* the expert box: a green tint */
+.version-title { margin: 0; }

@@ -4,10 +4,7 @@
 // name and progress bar (in src/layouts/Platform.astro) drive it. The songs
 // play in a random order, shuffled afresh each time the platform loads.
 //
-// The music starts by itself when the platform loads, if the browser allows
-// it (browsers can block sound before you've clicked anything: then the player
-// just waits for you to press play). Pressing pause is remembered (in this
-// browser), so it stays quiet until you press play again.
+// The music doesn't start by itself: it waits for you to press play.
 // It uses youtube-nocookie.com. The player element is kept across page
 // changes (transition:persist), so this runs once and the music carries on.
 
@@ -22,7 +19,8 @@ export {};
 
 const PLAY_ICON = 'M2 0V22L20 11Z';
 const PAUSE_ICON = 'M1 0H8V22H1ZM12 0H19V22H12Z';
-// set while someone has paused the music, so it doesn't start by itself
+// set while someone has paused the music (nothing reads it since autoplay
+// was removed; kept so it's easy to bring back)
 const PAUSED_KEY = 'advent-music-paused';
 // the volume (0-100) and mute someone chose, remembered in this browser
 const VOLUME_KEY = 'advent-music-volume';
@@ -291,13 +289,5 @@ if (root && playlist && !root.dataset.ready) {
     }
   });
 
-  // small screens hide the platform, player and all: no music you can't stop
-  const visible = () => root!.offsetParent !== null;
-
-  // Start playing as the page loads (unless it was paused). If the browser
-  // blocks it, the player stays as it is, with its play button.
-  async function autoplay() {
-    play(await load());
-  }
-  if (!localStorage.getItem(PAUSED_KEY) && visible()) void autoplay();
+  // No autoplay: the music only starts when you press play (or ⏭ / ⏮).
 }

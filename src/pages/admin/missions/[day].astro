@@ -1,9 +1,11 @@
 ---
 // Edit one mission: its date, everything on its overview, its guide
 // (Markdown) and whether it's live. Participants see it at /app/mission/N.
-import { eq } from 'drizzle-orm';
+// At the bottom: waivers, letting someone send this mission without the
+// Hackatime/Lapse time check and/or after it closes (see src/lib/submissions.ts).
+import { and, desc, eq, or, sql } from 'drizzle-orm';
 import Admin from '../../../layouts/Admin.astro';
-import { db, missions } from '../../../db';
+import { db, missions, submissions, timeWaivers, users } from '../../../db';
 import { allMissions } from '../../../lib/missions';
 
 export const prerender = false;
@@ -14,14 +16,46 @@ if (!mission) return Astro.redirect('/admin/missions/');
 
 let saved = false;
 let error: string | null = null;
-if (Astro.request.method === 'POST') {
-  const form = await Astro.request.formData();
+let waiverNotice: string | null = null;
+let waiverError: string | null = null;
+const form = Astro.request.method === 'POST' ? await Astro.request.formData() : null;
+const action = String(form?.get('action') ?? 'save');
+
+// time waivers: add one (by Slack ID or email), or take one back
+if (form && action === 'waive') {
+  const who = String(form.get('who') ?? '').trim().replace(/^@/, '');
+  const reason = String(form.get('reason') ?? '').trim().slice(0, 500);
+  const skipTime = form.get('skipTime') === 'on';
+  const late = form.get('late') === 'on';
+  const [person] = who
+    ? await db.select().from(users).where(or(eq(users.slackId, who), eq(sql`lower(${users.email})`, who.toLowerCase()))).limit(1)
+    : [];
+  if (!who) waiverError = 'Give their Slack ID or email.';
+  else if (!person) waiverError = `No one has signed in to Advent as ${who}. They need to sign in once first.`;
+  else if (reason.length < 5) waiverError = 'Say why (a few words), so reviewers know.';
+  else if (!skipTime && !late) waiverError = 'Tick what to waive: the time check, the deadline, or both.';
+  else {
+    await db
+      .insert(timeWaivers)
+      .values({ userId: person.id, day, reason, skipTime, late, grantedBy: Astro.locals.user!.id })
+      .onConflictDoUpdate({ target: [timeWaivers.userId, timeWaivers.day], set: { reason, skipTime, late, grantedBy: Astro.locals.user!.id } });
+    const what = [skipTime && 'without the time check', late && 'after it closes'].filter(Boolean).join(' and ');
+    waiverNotice = `${person.name ?? person.email ?? who} can now send day ${day} ${what}.`;
+  }
+} else if (form && action === 'unwaive') {
+  await db.delete(timeWaivers).where(and(eq(timeWaivers.id, String(form.get('id') ?? '')), eq(timeWaivers.day, day)));
+  waiverNotice = 'Waiver removed.';
+}
+
+if (form && action === 'save') {
   const text = (name: string) => String(form.get(name) ?? '');
   const date = text('date');
   const title = text('title').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) error = 'Pick a date.';
   else if (!title) error = 'Give it a title.';
   else if (form.get('cad') === 'on' && form.get('hardware') === 'on') error = 'A mission is CAD or hardware, not both.';
+  else if (form.get('slackBot') === 'on' && (form.get('cad') === 'on' || form.get('hardware') === 'on')) error = 'A Slack bot mission is neither CAD nor hardware.';
+  else if (form.get('twoVersions') === 'on' && !text('expertGuide').trim()) error = 'Two versions is ticked: write the expert guide (or untick it).';
   else {
     const changes = {
       date,
@@ -33,10 +67,24 @@ if (Astro.request.method === 'POST') {
       expertText: text('expertText'),
       requirements: text('requirements'),
       guide: text('guide'),
+      // a second, expert version of the guide (empty: just the one guide).
+      // Unticking "Two versions" removes it; the rest is kept for next time.
+      expertGuide: form.get('twoVersions') === 'on' ? text('expertGuide') : '',
+      beginnerImage: text('beginnerImage').trim(),
+      beginnerBlurb: text('beginnerBlurb'),
+      expertImage: text('expertImage').trim(),
+      expertBlurb: text('expertBlurb'),
+      expertDescription: text('expertDescription'),
+      expertImageUrl: text('expertImageUrl').trim(),
+      expertExpertText: text('expertExpertText'),
+      expertRequirements: text('expertRequirements'),
       // a CAD mission: the submit form asks for a Printables link instead of a repo
       cad: form.get('cad') === 'on',
       // a hardware mission: a GitHub repo and screenshot, time from Lapse only
       hardware: form.get('hardware') === 'on',
+      // a Slack bot mission: the playable link is their public Slack channel,
+      // and the pre-ship checks look at it and at the bot's extra features
+      slackBot: form.get('slackBot') === 'on',
       // asks "What did you make your own?" (required)
       askTwist: form.get('askTwist') === 'on',
       published: form.get('published') === 'on',
@@ -46,6 +94,20 @@ if (Astro.request.method === 'POST') {
     saved = true;
   }
 }
+
+// this day's waivers, with whether each person has sent it yet
+const waivers = await db
+  .select({
+    w: timeWaivers,
+    u: users,
+    by: sql<string | null>`(select name from users g where g.id = ${timeWaivers.grantedBy})`,
+    sent: submissions.id,
+  })
+  .from(timeWaivers)
+  .innerJoin(users, eq(users.id, timeWaivers.userId))
+  .leftJoin(submissions, and(eq(submissions.userId, timeWaivers.userId), eq(submissions.day, timeWaivers.day)))
+  .where(eq(timeWaivers.day, day))
+  .orderBy(desc(timeWaivers.createdAt));
 ---
 <Admin
   title={mission.title || `Day ${day}`}
@@ -72,6 +134,14 @@ if (Astro.request.method === 'POST') {
       Hardware mission <span class="muted">(people send a GitHub repo and screenshot, no playable link, and their time has to be recorded with Lapse)</span>
     </label>
     <label class="inline">
+      <input type="checkbox" name="slackBot" checked={mission.slackBot}>
+      Slack bot mission <span class="muted">(the playable link is their public Slack channel; pre-ship checks look at that channel, and opencode checks the bot does 2 things beyond its welcome message)</span>
+    </label>
+    <label class="inline">
+      <input type="checkbox" name="twoVersions" checked={mission.expertGuide.trim() !== ''}>
+      Two versions (beginner &amp; expert) <span class="muted">(people pick a guide first; each version gets its own card, overview and guide below)</span>
+    </label>
+    <label class="inline">
       <input type="checkbox" name="askTwist" checked={mission.askTwist}>
       Ask "What did you make your own?" <span class="muted">(required: for guided missions, where a copy of the tutorial isn't approved)</span>
     </label>
@@ -79,16 +149,6 @@ if (Astro.request.method === 'POST') {
     <h2>Overview</h2>
     <label>Title
       <input type="text" name="title" value={mission.title} required>
-    </label>
-    <label>Description <span class="muted">(Markdown: the short intro under the title)</span>
-      <textarea class="short" name="description">{mission.description}</textarea>
-    </label>
-    <label>Picture <span class="muted">(shown on the right: paste an image address, or upload one)</span>
-      <input type="text" name="imageUrl" value={mission.imageUrl} placeholder="https://...">
-    </label>
-    <label class="upload">
-      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="imageUrl">
-      <span class="muted" aria-live="polite"></span>
     </label>
     <div class="pair">
       <label>Guide written by <span class="muted">(their Slack name, shown as @name)</span>
@@ -98,30 +158,162 @@ if (Astro.request.method === 'POST') {
         <input type="text" name="authorSlackId" value={mission.authorSlackId} placeholder="U0123456789">
       </label>
     </div>
-    <label>"Already an expert?" <span class="muted">(Markdown: what to make instead of following the guide)</span>
-      <textarea class="short" name="expertText">{mission.expertText}</textarea>
-    </label>
-    <label>Requirements <span class="muted">(one per line)</span>
-      <textarea class="short" name="requirements">{mission.requirements}</textarea>
-    </label>
 
-    <h2>Guide</h2>
-    <div class="muted help">
-      Written in Markdown. Each <code># Heading</code> starts a section (its own page, numbered on the left),
-      and each <code>## Heading</code> is a part of that section (listed under it, with a dotted line between parts).
-      <code>**bold**</code>, <code>*italic*</code>, <code>[a link](https://...)</code>, lists, <code>`code`</code>
-      and pictures <code>![](https://...)</code> all work.
-    </div>
-    <label class="upload">Add a picture to the guide <span class="muted">(uploads it and puts it where your cursor is)</span>
-      <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="guide">
-      <span class="muted" aria-live="polite"></span>
-    </label>
-    <textarea name="guide" aria-label="Guide">{mission.guide}</textarea>
+    <!-- With "Two versions" ticked, everything below splits into two boxes,
+         Beginner and Expert, each with its pick-page card, overview and
+         guide (admin.css). Unticked, the Beginner box is just the mission's
+         fields as usual and the Expert box is hidden. -->
+    <section class="version-box">
+      <h2 class="version-title">Beginner version</h2>
+
+      <fieldset class="version-card">
+        <legend>Its card on the pick page</legend>
+        <label>Picture <span class="muted">(an image address, or upload one)</span>
+          <input type="text" name="beginnerImage" value={mission.beginnerImage} placeholder="https://...">
+        </label>
+        <label class="upload">
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="beginnerImage">
+        <span class="muted" aria-live="polite"></span>
+      </label>
+        <label>Short description <span class="muted">(Markdown, a sentence or two)</span>
+          <textarea class="short" name="beginnerBlurb">{mission.beginnerBlurb}</textarea>
+        </label>
+      </fieldset>
+
+      <h3 class="version-only">Overview</h3>
+      <label>Description <span class="muted">(Markdown: the short intro under the title)</span>
+        <textarea class="short" name="description">{mission.description}</textarea>
+      </label>
+      <label>Picture <span class="muted">(shown on the right: paste an image address, or upload one)</span>
+        <input type="text" name="imageUrl" value={mission.imageUrl} placeholder="https://...">
+      </label>
+      <label class="upload">
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="imageUrl">
+        <span class="muted" aria-live="polite"></span>
+      </label>
+      <label>"Already an expert?" <span class="muted">(Markdown: what to make instead of following the guide)</span>
+        <textarea class="short" name="expertText">{mission.expertText}</textarea>
+      </label>
+      <label>Requirements <span class="muted">(one per line)</span>
+        <textarea class="short" name="requirements">{mission.requirements}</textarea>
+      </label>
+
+      <h3>Guide</h3>
+      <div class="muted help">
+        Written in Markdown. Each <code># Heading</code> starts a section (its own page, numbered on the left),
+        and each <code>## Heading</code> is a part of that section (listed under it, with a dotted line between parts).
+        <code>**bold**</code>, <code>*italic*</code>, <code>[a link](https://...)</code>, lists, <code>`code`</code>
+        and pictures <code>![](https://...)</code> all work.
+      </div>
+      <label class="upload">Add a picture to the guide <span class="muted">(uploads it and puts it where your cursor is)</span>
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="guide">
+        <span class="muted" aria-live="polite"></span>
+      </label>
+      <textarea name="guide" aria-label="Guide">{mission.guide}</textarea>
+    </section>
+
+    <section class="version-box version-expert">
+      <h2 class="version-title">Expert version</h2>
+      <p class="muted help">Its overview boxes left empty use the Beginner version's. Unticking "Two versions" at the top and saving removes this guide.</p>
+
+      <fieldset class="version-card">
+        <legend>Its card on the pick page</legend>
+        <label>Picture <span class="muted">(an image address, or upload one)</span>
+          <input type="text" name="expertImage" value={mission.expertImage} placeholder="https://...">
+        </label>
+        <label class="upload">
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="expertImage">
+        <span class="muted" aria-live="polite"></span>
+      </label>
+        <label>Short description <span class="muted">(Markdown, a sentence or two)</span>
+          <textarea class="short" name="expertBlurb">{mission.expertBlurb}</textarea>
+        </label>
+      </fieldset>
+
+      <h3>Overview</h3>
+      <label>Description <span class="muted">(Markdown; empty = the Beginner one)</span>
+        <textarea class="short" name="expertDescription">{mission.expertDescription}</textarea>
+      </label>
+      <label>Picture <span class="muted">(on the right; empty = the Beginner one)</span>
+        <input type="text" name="expertImageUrl" value={mission.expertImageUrl} placeholder="https://...">
+      </label>
+      <label class="upload">
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="expertImageUrl">
+        <span class="muted" aria-live="polite"></span>
+      </label>
+      <label>"Still an expert?" <span class="muted">(Markdown; empty = the Beginner one)</span>
+        <textarea class="short" name="expertExpertText">{mission.expertExpertText}</textarea>
+      </label>
+      <label>Requirements <span class="muted">(one per line; empty = the Beginner ones)</span>
+        <textarea class="short" name="expertRequirements">{mission.expertRequirements}</textarea>
+      </label>
+
+      <h3>Guide</h3>
+      <label class="upload">Add a picture to the guide <span class="muted">(uploads it and puts it where your cursor is)</span>
+        <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-upload="expertGuide">
+        <span class="muted" aria-live="polite"></span>
+      </label>
+      <textarea name="expertGuide" aria-label="Expert guide" placeholder="# The expert guide (Markdown, like the beginner one)">{mission.expertGuide}</textarea>
+    </section>
 
     <label class="inline"><input type="checkbox" name="published" checked={mission.published}> Published (unpublished missions never open)</label>
     <button type="submit">Save</button>
   </form>
   <p class="muted">Preview shows the saved version: save first.</p>
+
+  <!-- waivers: someone forgot to record their time (Lapse, Hackatime) but
+       did the work, or got stuck and missed the deadline; this lets them
+       send it with no time check, after it closes, or both -->
+  <section class="card" id="waivers">
+    <h2>Waivers</h2>
+    <p class="muted">
+      Let someone send this mission without the {mission.hardware ? 'Lapse' : 'Hackatime'} time check (for example
+      when they forgot to record: picking projects becomes optional, there's no minimum, and the reason goes to
+      the reviewer on Ari), and/or after it closes (their time still counts from the mission's 24 hours, and
+      Submit stays open for them until they send it). Only for day {day}.
+    </p>
+    {waiverNotice && <p class="notice">{waiverNotice}</p>}
+    {waiverError && <p class="notice error">{waiverError}</p>}
+    <form method="post" action="#waivers" class="stack">
+      <input type="hidden" name="action" value="waive">
+      <div class="pair">
+        <label>Their Slack ID or email
+          <input type="text" name="who" required placeholder="U0123456789">
+        </label>
+        <label>Why <span class="muted">(shown to the reviewer)</span>
+          <input type="text" name="reason" required minlength="5" maxlength="500" placeholder="Forgot to start Lapse; showed the PCB in #advent">
+        </label>
+      </div>
+      <label class="inline"><input type="checkbox" name="skipTime" checked> Waive the time check</label>
+      <label class="inline"><input type="checkbox" name="late"> Let them send it after it closes</label>
+      <button type="submit">Add waiver</button>
+    </form>
+    {waivers.length > 0 && (
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Who</th><th>Waives</th><th>Why</th><th>By</th><th>Sent?</th><th></th></tr></thead>
+          <tbody>
+            {waivers.map(({ w, u, by, sent }) => (
+              <tr>
+                <td>{u.name ?? u.email}<div class="muted">{u.slackId}</div></td>
+                <td>{[w.skipTime && 'time check', w.late && 'deadline'].filter(Boolean).join(', ')}</td>
+                <td>{w.reason}</td>
+                <td>{by ?? '-'}</td>
+                <td>{sent ? <a href={`/admin/submissions/${sent}/`}>Yes</a> : 'Not yet'}</td>
+                <td>
+                  <form method="post" action="#waivers">
+                    <input type="hidden" name="action" value="unwaive">
+                    <input type="hidden" name="id" value={w.id}>
+                    <button type="submit" class="small ghost">Remove</button>
+                  </form>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </section>
 </Admin>
 
 <script>

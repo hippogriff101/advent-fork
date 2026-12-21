@@ -84,18 +84,25 @@ body.platform {
   width: calc(200 * var(--u)); /* logo size: change this, the height follows */
   line-height: 0;
 }
-.dash-logo img {
+.dash-logo svg {   /* src/components/AdventLogo.astro */
+  display: block;
   width: 100%;
   height: auto;
+  overflow: visible;   /* the hat can bounce above it while it's written on */
 }
 
-.dash-logo img { transition: filter 0.2s ease; }
-.dash-logo:hover img { filter: brightness(1.12); }
+/* written on as the platform loads (the script in src/layouts/Platform.astro):
+   hidden until then. If the script never runs, it shows after 3s anyway. */
+.logo-entering .dash-logo { animation: logo-wait 0s 3s backwards; }
+@keyframes logo-wait { from { visibility: hidden; } }
+
+.dash-logo svg { transition: filter 0.2s ease; }
+.dash-logo:hover svg { filter: brightness(1.12); }
 
 /* ----- Calendar ----- */
 .dash-center {
   position: relative;
-  padding: 0 calc(30 * var(--u));   /* room either side of the calendar (was 60) */
+  padding: 0 calc(14 * var(--u));   /* room either side of the calendar, on top of the grid's 34 gap (was 30) */
   /* The countdown and calendar together sit in the middle of the space
      under the blue strip. The countdown hangs 45 above this box (12 gap +
      33 text), and the page has 36 of padding at the top and 30 at the
@@ -107,7 +114,7 @@ body.platform {
 
 
 /* The calendar is as big as fits, whichever runs out first:
-   - 900 at most (on big screens),
+   - 1000 at most (on big screens; was 900),
    - the middle column's width (100%),
    - the height left on the screen (laptops): from under the blue strip
      (--edge-height + 30px), less the page's padding (36 + 30) and the
@@ -115,10 +122,34 @@ body.platform {
    0.706875 = the calendar picture's height / width. */
 .dash-center .calendar {
   max-width: min(
-    calc(900 * var(--u)),
+    calc(1000 * var(--u)),
     calc((100vh - var(--edge-height) - 30px - calc(105 * var(--u))) / 0.706875)
   );
 }
+
+/* the calendar's window and its art (the background and the doors, which
+   are placed as % of it). On phones the opening run ends by zooming the
+   art in on today's door (src/pages/app/index.astro sets the window's
+   height and the art's transform); the window hides the rest. */
+.calendar-window { position: relative; }
+.calendar-art { position: relative; transform-origin: 0 0; }
+.calendar-zoomed { overflow: hidden; margin-inline: auto; }   /* centred when it's narrower than the calendar */
+.calendar-zoomed,
+.calendar-zoomed .calendar-art {
+  transition:
+    width 0.8s cubic-bezier(0.65, 0, 0.35, 1),
+    height 0.8s cubic-bezier(0.65, 0, 0.35, 1),
+    transform 0.8s cubic-bezier(0.65, 0, 0.35, 1);   /* 0.8s = ZOOM in the script */
+}
+.calendar-zoom-still,
+.calendar-zoom-still .calendar-art,
+.calendar-settled,
+.calendar-settled .calendar-art { transition: none; }   /* settling looks the same, so no animation */
+/* once settled, today's door uses its sharp cut-out, which is exactly
+   the box (so no offsets), and its box's cut-out is the door's background,
+   showing through once it's open. ".door" beats style.css's ".door-N img". */
+.door.door-sharp { background: center / 100% 100% no-repeat; }
+.door.door-sharp > img { width: 100%; left: 0; top: 0; }
 
 /* "Day 1 ends in 14:39:40!" just above the calendar */
 .calendar-countdown {
@@ -137,12 +168,7 @@ body.platform {
 }
 .calendar-countdown span { font-variant-numeric: tabular-nums; }   /* digits don't jiggle */
 
-/* doors: no hover grow or animation on this page */
-.platform .door,
-.platform .door:hover {
-  transform: none;
-  transition: none;
-}
+/* doors grow a little on hover, like on the front page (style.css) */
 
 .platform .door::after { display: none; }   /* no outlines round the doors (the front page keeps them) */
 
@@ -196,6 +222,17 @@ body.platform {
 .door-today.opened::before { display: none; }
 .door-today.opened { cursor: auto; }
 
+/* doors opened by the run as the page loads (past days, and today's if
+   you've opened it before; see src/pages/app/index.astro): a quicker fade,
+   so the whole run is over in a moment. Until it reaches them they're shut
+   like any other door: no shine, no stripes, nothing to click. */
+.door-quick > img { transition: opacity 0.25s ease; }
+.door-quick .door-prize { transition: opacity 0.25s ease 0.1s, background-color 0.2s ease; }
+.door-quick.door-today .door-sticker { transition-delay: 0.2s, 0s; }
+.door-quick:not(.opened) { cursor: auto; }
+.door-quick:not(.opened)::before { display: none; }
+.door-quick:not(.opened):hover > img { filter: none; }
+
 /* what's behind the door: "Day 1" and a "View mission" link */
 .door-prize {
   position: absolute;
@@ -212,6 +249,56 @@ body.platform {
   text-decoration: none;
 }
 .door-today.opened .door-prize { opacity: 1; pointer-events: auto; }
+
+/* the stickers inside today's open door (picked at random in
+   src/pages/app/index.astro): sitting in the bottom corners of the box,
+   behind "Day 1" and the button. The door is the container, so each
+   sticker fits its door, tall or wide (cqw / cqh = % of its width / height).
+   z-index -1 keeps them under the text (.door-prize is its own layer).
+   ".door" beats style.css's ".door-N img", which places each door's art.
+
+   They try to keep clear of the button and the frame: each is as big as
+   the free space under the button (--below) or beside it (--beside),
+   whichever is bigger, but never smaller than --least (so on a small door
+   they still show, and may overlap a little) or bigger than --most.
+   "Day 1" and the button reach 24.5 above and below the middle, and the
+   button is 92 wide; 3 more keeps a little gap. --edge is how far in from
+   the door's edge they sit: past the 6-wide frame. */
+.door-prize { container-type: size; }
+.door .door-sticker {
+  --edge-x: calc(9 * var(--u));
+  --edge-y: calc(9 * var(--u));
+  --below: calc(50cqh - 27.5 * var(--u) - var(--edge-y));
+  --beside: calc(50cqw - 49 * var(--u) - var(--edge-x));
+  --least: min(26cqw, 24cqh);
+  --most: min(42cqw, 40cqh);
+  position: absolute;
+  z-index: -1;
+  width: clamp(var(--least), max(var(--below), var(--beside)), var(--most));
+  height: auto;
+  top: auto;
+  bottom: var(--edge-y);
+  scale: 0.6;
+  transition: scale 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) 0.45s, rotate 0.25s ease;   /* pops in just after the door fades */
+}
+.door .door-sticker-1 { left: var(--edge-x); right: auto; rotate: -10deg; }
+.door .door-sticker-2 { left: auto; right: var(--edge-x); rotate: 14deg; }
+/* phones: the zoom hides 4% of the door on each side (CROP in index.astro)
+   and the frame is on the window instead, 13px (10 at the zoomed door's
+   size) */
+@media (max-width: 900px), (max-height: 540px) {
+  .door .door-sticker {
+    --edge-x: calc(4cqw + 13 * var(--u));
+    --edge-y: calc(4cqh + 13 * var(--u));
+  }
+}
+.door-today.opened .door-sticker { scale: 1; }
+/* hovering the open door: the stickers wobble the other way a little */
+.door-today.opened .door-prize:hover .door-sticker-1 { rotate: -2deg; }
+.door-today.opened .door-prize:hover .door-sticker-2 { rotate: 6deg; }
+@media (prefers-reduced-motion: reduce) {
+  .door .door-sticker { transition: none; }
+}
 /* hovering an open door: its inside lights up a little, to show it can be clicked */
 .door-today.opened .door-prize:hover { background-color: rgba(255, 245, 230, 0.12); }
 
@@ -224,19 +311,28 @@ body.platform {
   color: #ffefd9;
 }
 
-.door-prize-button {       /* "View mission" */
-  padding: calc(2 * var(--u)) calc(4 * var(--u));
-  background: #ffefd9;
-  font-family: 'Tarif', Georgia, serif;
-  font-size: calc(12 * var(--u));
+.door-prize-button {       /* "View mission": red stripes, like the "Day 1" tab and Start the Guide, with a cream edge so it stands out on the red doors */
+  padding: calc(3 * var(--u)) calc(9 * var(--u)) calc(2 * var(--u));
+  background: repeating-linear-gradient(
+    45deg,
+    #c83f34 0 calc(5 * var(--u)),
+    #d04b40 calc(5 * var(--u)) calc(10 * var(--u))   /* 10 = one stripe of each colour */
+  );
+  border: calc(1.5 * var(--u)) solid #fbeedd;
+  border-radius: calc(5 * var(--u));
+  font-family: 'Tropikal', 'Tarif', Georgia, serif;
+  font-size: calc(13 * var(--u));
   font-weight: 700;
-  color: #4b3f30;
+  line-height: 1.1;
+  color: #fbeedd;
   white-space: nowrap;
+  transition: scale 0.15s ease;
 }
+/* hovering an open door: the button grows a little, like Start the Guide */
+.door-today.opened .door-prize:hover .door-prize-button { scale: 1.06; }
 
 /* the mission's picture (if it has one): a small square tile above
-   "Day 1", like a photo pinned up: a cream frame (the "View mission"
-   button's colour) with rounded corners, a soft shadow and a slight tilt.
+   "Day 1", like a photo pinned up: a cream frame with rounded corners, a soft shadow and a slight tilt.
    The picture fills the square (its edges are trimmed if it isn't square).
    56 on roomy doors; on small ones it shrinks to fit (at most 32% of the
    door's height, so day 5's short door still has room round it).
@@ -268,11 +364,97 @@ body.platform {
   .door .door-prize-image { transition: none; }
 }
 
+/* ----- Today's door, once it's open (class "door-current") -----
+   The same candy-cane border as today's mission card (.mission-card-today):
+   red and cream stripes sliding round, just inside the door's edge, over
+   everything in it. It draws itself on as the door opens, growing out of
+   the top-left corner: along the top and down the left side at once, then
+   down the right and along the bottom, meeting in the bottom-right corner.
+   (A circle centred on the top-left corner, growing until it reaches the
+   far corner: --frame-reach, 0 to 100% of that distance.)
+   It's the door's ::after (the front page's outline; hidden on the other
+   doors here): stripes, with a mask of three layers, from the bottom: all
+   of it, less the inside (leaving a 6-wide frame), and only as far as the
+   circle has reached. ".platform .door" beats the rules above that hide
+   or fade ::after. */
+@property --frame-reach {   /* so it can be animated (without it, the frame is just there) */
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 100%;
+}
+.platform .door.door-current.opened::after,
+.calendar-settled:has(.door-current.opened)::after {
+  -webkit-mask:
+    radial-gradient(farthest-corner at 0 0, #000 var(--frame-reach), transparent 0),
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: source-in, xor;
+          mask:
+    radial-gradient(farthest-corner at 0 0, #000 var(--frame-reach), transparent 0),
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+          mask-composite: intersect, exclude;
+}
+.platform .door.door-current.opened::after {
+  display: block;
+  opacity: 1;
+  z-index: 3;
+  border: 0;
+  padding: calc(6 * var(--u));
+  background: repeating-linear-gradient(
+    45deg,
+    #c83f34 0 calc(8 * var(--u)),
+    #fbeedd calc(8 * var(--u)) calc(16 * var(--u))   /* 16 = one red + one cream stripe */
+  ) 0 0 / calc(16 * 1.41421 * var(--u)) calc(16 * 1.41421 * var(--u));   /* one pair per tile, so tiles join */
+  box-shadow: inset 0 0 0 calc(1.5 * var(--u)) #a10d15;   /* a thin dark-red edge round the outside */
+  animation:
+    door-candy-cane 3s linear infinite,
+    frame-draw 0.9s cubic-bezier(0.45, 0, 0.25, 1) 0.2s both;   /* 0.2s: once the door has started fading */
+}
+@keyframes door-candy-cane {
+  to { background-position: calc(16 * 1.41421 * var(--u)) 0; }
+}
+@keyframes frame-draw {
+  from { --frame-reach: 0%; }
+  to   { --frame-reach: 100%; }
+}
+
+/* phones: the zoom cuts off the door's edges (CROP in the script), so the
+   frame goes round the zoomed window instead, drawn once the zoom is over
+   ("calendar-settled") and the door is open (straight away if it opened in
+   the run, or when you tap it). The door's own frame isn't shown on
+   phones. In px, as the window isn't scaled. (The phone sizes are the same
+   as PHONE in the script.) */
+@media (max-width: 900px), (max-height: 540px) {
+  .platform .door.door-current.opened::after { display: none; }
+}
+.calendar-settled:has(.door-current.opened)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  padding: 13px;   /* the frame's thickness */
+  background: repeating-linear-gradient(45deg, #c83f34 0 12px, #fbeedd 12px 24px) 0 0 / calc(24px * 1.41421) calc(24px * 1.41421);   /* 24 = one red + one cream stripe */
+  box-shadow: inset 0 0 0 2.5px #a10d15;
+  animation:
+    window-candy-cane 3s linear infinite,
+    frame-draw 0.9s cubic-bezier(0.45, 0, 0.25, 1) 0.2s both;
+}
+@keyframes window-candy-cane {
+  to { background-position: calc(24px * 1.41421) 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .platform .door.door-current.opened::after,
+  .calendar-settled:has(.door-current.opened)::after { animation: none; }   /* the frame's just there */
+}
+
 /* ----- Past days' doors (class "door-past") -----
    Open, and you can still click through to the mission. Diagonal stripes
    slide slowly across them, like a Minecraft world border: red if you
    missed that day, green if you shipped to it ("door-shipped", below). */
-.door-today.door-past::before {
+.door-today.door-past.opened::before {
   content: "";
   display: block;
   position: absolute;
@@ -286,8 +468,11 @@ body.platform {
   );
   background-size: calc(24 * 1.41421 * var(--u)) calc(24 * 1.41421 * var(--u));   /* one stripe pair per tile, so tiles join without a seam */
   box-shadow: inset 0 0 0 calc(2 * var(--u)) rgba(225, 70, 70, 0.7);   /* a thin glowing edge */
-  animation: border-stripes 1.6s linear infinite;   /* 1.6s = how long one stripe takes to move along */
+  animation:
+    border-stripes 1.6s linear infinite,   /* 1.6s = how long one stripe takes to move along */
+    stripes-in 0.3s ease both;             /* fade in as the door opens */
 }
+@keyframes stripes-in { from { opacity: 0; } }
 
 /* slides the stripes sideways by exactly one dark + light pair, so it loops
    without a jump (24 x 1.414: stripes at 45° repeat that far apart sideways) */
@@ -297,7 +482,7 @@ body.platform {
 }
 
 /* a day you shipped: green stripes instead of red */
-.door-today.door-past.door-shipped::before {
+.door-today.door-past.door-shipped.opened::before {
   background-image: repeating-linear-gradient(
     45deg,
     rgba(40, 105, 45, 0.72) 0 calc(12 * var(--u)),
@@ -307,7 +492,7 @@ body.platform {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .door-today.door-past::before { animation: none; }
+  .door-today.door-past.opened::before { animation: none; }
 }
 
 /* =====================================================
@@ -399,8 +584,41 @@ body.platform {
   font-weight: 700;
 }
 
+/* the album art on the left, the song name and artist beside it */
+.player-now {
+  display: flex;
+  align-items: center;
+  gap: calc(10 * var(--u));
+  margin-top: calc(12 * var(--u));
+  text-align: left;
+}
+.player-text { flex: 1; min-width: 0; }   /* min-width: so long names get "..." */
+.player-art {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: calc(40 * var(--u));
+  height: calc(40 * var(--u));
+  overflow: hidden;
+  background: #e2a8a3;
+  border: calc(2 * var(--u)) solid #c83f34;
+  border-radius: 4px;
+}
+.player-art svg { height: calc(18 * var(--u)); width: auto; fill: #c83f34; }
+/* the thumbnail is 16:9 with the square album cover in the middle:
+   cropping it to a square leaves just the cover */
+.player-art img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.player-art img[hidden] { display: none; }
+
 .player-track {
-  margin: calc(14 * var(--u)) 0 0;
+  margin: 0;
   font-family: 'Tropikal', 'Tarif', Georgia, serif;
   font-size: calc(14 * var(--u));
   font-weight: 700;
@@ -1139,6 +1357,51 @@ body.platform-mission {
   border: 3px solid #d9bdb0;
   border-radius: 8px;
   color: #c83f34;
+}
+
+/* today's mission: a candy-cane border (red and cream stripes, like the
+   "Day 1" tab) slowly sliding round, and "Today's mission" in a red tag
+   in the middle of its bottom edge (the top has the countdown above it). The card's own white is painted only
+   inside the border (padding-box), the stripes under the border. */
+.mission-card-today {
+  position: relative;
+  border: calc(7 * var(--u)) solid transparent;
+  background:
+    linear-gradient(#fffdfd, #fffdfd) padding-box,
+    repeating-linear-gradient(
+      45deg,
+      #c83f34 0 calc(10 * var(--u)),
+      #fbeedd calc(10 * var(--u)) calc(20 * var(--u))   /* 20 = one red + one cream stripe */
+    ) border-box;
+  background-size: auto, calc(20 * 1.41421 * var(--u)) calc(20 * 1.41421 * var(--u));   /* one pair per tile, so tiles join */
+  box-shadow: 0 0 0 calc(2 * var(--u)) #a10d15, 0 calc(4 * var(--u)) calc(14 * var(--u)) rgba(161, 13, 21, 0.25);
+  animation: candy-cane 3s linear infinite;
+}
+@keyframes candy-cane {
+  from { background-position: 0 0, 0 0; }
+  to   { background-position: 0 0, calc(20 * 1.41421 * var(--u)) 0; }
+}
+.mission-card-today::before {
+  content: "Today's mission";
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  translate: -50% calc(50% + 3.5 * var(--u));   /* centred on the border (half of its 7) */
+  padding: calc(3 * var(--u)) calc(14 * var(--u)) calc(1 * var(--u));
+  background: #c83f34;
+  border: calc(2 * var(--u)) solid #a10d15;
+  border-radius: 999px;
+  font-family: 'Tropikal', 'Tarif', Georgia, serif;
+  font-size: max(14px, calc(17 * var(--u)));
+  font-weight: 700;
+  line-height: 1.1;
+  color: #fbeedd;
+  white-space: nowrap;
+}
+/* room under the card for the tag's lower half */
+.mission-card-today + .mission-row { margin-top: calc(28 * var(--u)); }
+@media (prefers-reduced-motion: reduce) {
+  .mission-card-today { animation: none; }
 }
 
 .mission-top {
@@ -1880,7 +2143,11 @@ body.platform-prizes .events { visibility: hidden; }
     gap: 10px;
     padding: 10px 12px;
   }
-  body.platform:not(.platform-mission) .snow-cap, body.platform:not(.platform-mission) .snowman-talk { display: none; }
+  body.platform:not(.platform-mission) .snow-cap { display: none; }
+  /* the snowman's bubble: above the card, its tail pointing down at him */
+  body.platform:not(.platform-mission) .snowman-bubble { left: 4px; bottom: calc(100% + 12px); max-width: min(280px, 90vw); padding: 7px 12px 8px; border-width: 2px; border-radius: 12px; transform-origin: 30px 100%; }
+  body.platform:not(.platform-mission) .snowman-bubble p { font-size: 14px; }
+  body.platform:not(.platform-mission) .snowman-bubble::after { left: 24px; bottom: -7px; width: 11px; height: 11px; border-width: 0 2px 2px 0; }
   body.platform:not(.platform-mission) .snowman { position: static; width: 50px; }
   body.platform:not(.platform-mission) .progress-count { font-size: 32px; }
   body.platform:not(.platform-mission) .progress-label { margin: 0; font-size: 19px; }
@@ -1920,7 +2187,24 @@ body.platform-prizes .events { visibility: hidden; }
 
 /* ===== the submit page (/app/mission/3/submit) =====
    The same paper as the guide, with the form on it. */
-.mission-button[aria-disabled="true"] { opacity: 0.5; }   /* Submit, once shipping is closed */
+/* Submit, once shipping is closed ("Submissions closed"): no red, no
+   stripes, dark brown text on the page's beige so it can still be read
+   (about 9.7:1), and it may wrap onto two lines in the narrow column */
+.mission-button[aria-disabled="true"],
+.mission-actions .mission-button[aria-disabled="true"] {
+  background: rgb(255 250 243 / 0.55);
+  border: calc(2 * var(--u)) dashed #8a6f5c;
+  border-radius: 6px;
+  color: #4a3528;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.1;
+  height: auto;
+  min-height: calc(45 * var(--u));
+  padding: calc(6 * var(--u)) calc(12 * var(--u));
+  box-sizing: border-box;
+}
+.mission-actions .mission-button[aria-disabled="true"]:hover { text-decoration: none; box-shadow: none; }
 
 .submit-card { min-height: 0; color: #c83f34; }   /* the submit page keeps its red text */
 
@@ -2180,7 +2464,154 @@ body.platform-prizes .events { visibility: hidden; }
   white-space: nowrap;
 }
 .picker-time.is-today { color: #c83f34; font-weight: 700; }
+/* sent with another day's mission: listed, but it can't be picked again */
+.picker-row.is-used { cursor: default; opacity: 0.55; }
+.picker-row.is-used:hover { background: none; }
+.picker-row.is-used input { cursor: default; background: #f6ece9; }
 .picker-empty { padding: calc(12 * var(--u)) calc(14 * var(--u)); color: #9c7656; }
+
+/* Lapse timelapses (hardware missions): a grid of cards instead of rows.
+   Each card is a label around a hidden checkbox: picking one rings it in
+   red and ticks its corner. */
+.picker-list.picker-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(calc(250 * var(--u)), 1fr));
+  gap: calc(14 * var(--u));
+  max-height: calc(560 * var(--u));
+  padding: calc(14 * var(--u));
+}
+.picker-cards li + li { border-top: 0; }
+.picker-cards .picker-empty { grid-column: 1 / -1; padding: calc(4 * var(--u)); }
+.tl-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: #fff;
+  border: calc(2 * var(--u)) solid #f1d8d3;
+  border-radius: calc(8 * var(--u));
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+}
+.tl-card:hover { border-color: #e3a9a2; transform: translateY(calc(-2 * var(--u))); }
+.tl-card:has(:checked) {
+  border-color: #c83f34;
+  box-shadow: 0 0 0 calc(2 * var(--u)) #f6cfca;
+}
+.tl-card:has(:focus-visible) { outline: calc(2 * var(--u)) solid #c83f34; outline-offset: calc(2 * var(--u)); }
+.tl-check {           /* still a real checkbox, for the keyboard and the form */
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.tl-thumb {
+  position: relative;
+  display: block;
+  aspect-ratio: 16 / 9;
+  background: #f6e4e0;
+}
+.tl-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.tl-thumb-empty {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-size: 0.8em;
+  color: #c9a48a;
+}
+.tl-duration {
+  position: absolute;
+  z-index: 1;
+  right: calc(6 * var(--u));
+  bottom: calc(6 * var(--u));
+  padding: calc(2 * var(--u)) calc(7 * var(--u));
+  border-radius: calc(4 * var(--u));
+  background: rgb(40 20 16 / 0.78);
+  color: #fff;
+  font-size: 0.8em;
+  font-weight: 700;
+}
+.tl-tick {
+  position: absolute;
+  z-index: 1;
+  top: calc(6 * var(--u));
+  left: calc(6 * var(--u));
+  display: grid;
+  place-items: center;
+  width: calc(22 * var(--u));
+  height: calc(22 * var(--u));
+  border: calc(2 * var(--u)) solid #fff;
+  border-radius: 50%;
+  background: rgb(40 20 16 / 0.35);
+}
+.tl-tick::after {
+  content: '';
+  width: calc(5 * var(--u));
+  height: calc(9 * var(--u));
+  margin-top: calc(-2 * var(--u));
+  border: solid #fff;
+  border-width: 0 calc(2 * var(--u)) calc(2 * var(--u)) 0;
+  transform: rotate(45deg) scale(0);
+  transition: transform 0.1s;
+}
+.tl-card:has(:checked) .tl-tick { background: #c83f34; border-color: #c83f34; }
+.tl-card:has(:checked) .tl-tick::after { transform: rotate(45deg) scale(1); }
+.tl-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(3 * var(--u));
+  padding: calc(8 * var(--u)) calc(10 * var(--u)) calc(10 * var(--u));
+}
+.tl-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tl-card:has(:checked) .tl-name { color: #c83f34; }
+.tl-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: calc(8 * var(--u));
+  font-size: 0.82em;
+  color: #c9a48a;
+}
+.tl-thumb::after {          /* darkens the picture a little on hover, behind the play button */
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgb(40 20 16 / 0);
+  transition: background 0.15s;
+  pointer-events: none;
+}
+.tl-card:hover .tl-thumb::after { background: rgb(40 20 16 / 0.18); }
+.tl-play {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  place-items: center;
+  width: calc(46 * var(--u));
+  height: calc(46 * var(--u));
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.92);
+  box-shadow: 0 calc(2 * var(--u)) calc(10 * var(--u)) rgb(40 20 16 / 0.3);
+  color: #c83f34;
+  opacity: 0.9;
+  transform: translate(-50%, -50%);
+  transition: opacity 0.15s, transform 0.15s, box-shadow 0.15s;
+}
+.tl-play svg { width: calc(20 * var(--u)); height: calc(20 * var(--u)); margin-left: calc(2 * var(--u)); }
+.tl-card:hover .tl-play { opacity: 1; }
+.tl-play:hover,
+.tl-play:focus-visible {
+  opacity: 1;
+  background: #fff;
+  box-shadow: 0 calc(3 * var(--u)) calc(14 * var(--u)) rgb(40 20 16 / 0.4);
+  transform: translate(-50%, -50%) scale(1.08);
+}
+.tl-play:focus-visible { outline: calc(2 * var(--u)) solid #c83f34; outline-offset: calc(2 * var(--u)); }
 .picker-total {
   display: flex;
   justify-content: space-between;
@@ -2206,6 +2637,8 @@ body.platform-prizes .events { visibility: hidden; }
   justify-content: space-between;
   gap: calc(12 * var(--u));
 }
+.picker-actions { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: calc(8 * var(--u)); }
+.picker-refresh [hidden] { display: none; }
 .picker-refresh {
   display: inline-flex;
   align-items: center;
@@ -2505,3 +2938,245 @@ body:has(.closed-banner) { --banner: 42px; padding-top: var(--banner); }
    shows once "Other" is picked */
 .track-other { display: none; margin-top: 8px; }
 .submit-field:has(input[name="guideTrack"][value="other"]:checked) .track-other { display: block; }
+
+/* =====================================================
+   Little signs of life: the logo jingles now and then, the stickers
+   sway, the green background follows the mouse a little (the script in
+   src/layouts/Platform.astro sets --pan-x / --pan-y) and the stripes
+   drift slowly. All of it is off for people who've turned off animations.
+   ===================================================== */
+@property --pan-x { syntax: '<length>'; inherits: true; initial-value: 0px; }
+@property --pan-y { syntax: '<length>'; inherits: true; initial-value: 0px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* the background: moves slowly after the mouse, up to 8px each way */
+  :root:has(> body.platform) {
+    transition: --pan-x 1.6s cubic-bezier(0.2, 0.7, 0.3, 1), --pan-y 1.6s cubic-bezier(0.2, 0.7, 0.3, 1);
+  }
+  body.platform { background-position: var(--pan-x) var(--pan-y); }
+
+  /* the logo: every 12s it swings like an ornament hanging from the strip */
+  .dash-logo svg {
+    transform-origin: 50% 0;
+    animation: logo-jingle 12s ease-in-out 4s infinite;
+  }
+  @keyframes logo-jingle {
+    0%, 14%, 100% { transform: none; }
+    3%  { transform: rotate(-4deg) scale(1.03); }
+    6%  { transform: rotate(3deg)  scale(1.03); }
+    9%  { transform: rotate(-1.5deg); }
+    12% { transform: rotate(0.5deg); }
+  }
+
+  /* the snowman: rocks gently on the snow, and breathes */
+  .snowman img { animation: snowman-sway 6s ease-in-out infinite; }
+  @keyframes snowman-sway {
+    0%, 100% { transform: rotate(-2deg); }
+    50%      { transform: rotate(2deg) scale(1, 1.02); }
+  }
+
+  /* the bow on the menu: a quick wiggle every 9s */
+  .menu-bow { animation: bow-wiggle 9s ease-in-out 2s infinite; }
+  @keyframes bow-wiggle {
+    0%, 82%, 100% { transform: none; }
+    85% { transform: rotate(-7deg) scale(1.05); }
+    89% { transform: rotate(5deg)  scale(1.05); }
+    93% { transform: rotate(-2deg); }
+    96% { transform: rotate(1deg); }
+  }
+
+  /* the Santa hat: its tip flops a little, from the brim */
+  .profile-hat {
+    transform-origin: 35% 80%;
+    animation: hat-flop 5s ease-in-out infinite;
+  }
+  @keyframes hat-flop {
+    0%, 100% { transform: rotate(0deg); }
+    50%      { transform: rotate(-3deg); }
+  }
+
+  /* the stickers in today's door: bob and tilt, out of step with each other.
+     (transform, so it adds to their pop-in scale and their rotate) */
+  .door-today.opened .door-sticker { animation: sticker-bob 4s ease-in-out 0.9s infinite; }
+  .door-today.opened .door-sticker-2 { animation-duration: 4.7s; animation-delay: 1.4s; }
+  @keyframes sticker-bob {
+    0%, 100% { transform: none; }
+    50%      { transform: translateY(-4%) rotate(3deg); }
+  }
+
+  /* the stripes drift slowly. Each pattern is one tile wide (for the
+     diagonal ones: one stripe of each colour x 1.41421, so the tiles join)
+     and slides along by exactly one tile, so it loops seamlessly. */
+  .top-strip {
+    background-size: 28px 100%;   /* 28 = one stripe of each blue */
+    animation: strip-drift 6s linear infinite;
+  }
+  @keyframes strip-drift { to { background-position: 28px 0; } }
+
+  .player,
+  .profile { --stripe: 16px; }
+  .mission-back,
+  .mission-day,
+  .mission-expert { --stripe: calc(20 * var(--u)); }
+  .door-prize-button { --stripe: calc(10 * var(--u)); }
+  .player,
+  .profile,
+  .mission-back,
+  .mission-day,
+  .mission-expert,
+  .door-prize-button {
+    background-size: calc(var(--stripe) * 1.41421) calc(var(--stripe) * 1.41421);
+    animation: stripes-drift 10s linear infinite;
+  }
+  .door-prize-button { animation-duration: 6s; }
+  @keyframes stripes-drift { to { background-position: calc(var(--stripe) * 1.41421) 0; } }
+
+  /* the snowman dances while the music plays (src/scripts/player.ts sets
+     data-music). 1.2s = two beats of 0.6s, a bounce on each */
+  html[data-music="playing"] .snowman img { animation: snowman-dance 1.2s ease-in-out infinite; }
+  @keyframes snowman-dance {
+    0%, 100% { transform: rotate(-6deg) scale(1.03, 0.96); }
+    25%      { transform: translateY(-6%) rotate(0deg) scale(0.98, 1.03); }
+    50%      { transform: rotate(6deg) scale(1.03, 0.96); }
+    75%      { transform: translateY(-6%) rotate(0deg) scale(0.98, 1.03); }
+  }
+
+  /* the countdown pulses in the last hour of a day (it glows: see below) */
+  .countdown-urgent { animation: countdown-pulse 1s ease-in-out infinite; }
+  @keyframes countdown-pulse { 50% { scale: 1.04; } }
+
+  /* the doors that aren't open yet rattle when you hover them, as if locked */
+  .platform .door:not(.door-today):hover { animation: door-locked 0.45s ease-in-out; }
+  @keyframes door-locked {
+    0%, 100% { translate: 0 0; }
+    15% { translate: -1.5% 0; }
+    35% { translate: 1.3% 0; }
+    55% { translate: -0.9% 0; }
+    75% { translate: 0.5% 0; }
+  }
+
+  /* toys (src/scripts/alive.ts): click the bow to spin it, the hat to swing it */
+  .menu-bow,
+  .profile-hat { pointer-events: auto; cursor: pointer; }
+
+  /* the door of a day you've just shipped: glows green and bounces twice */
+  .platform .door.door-celebrate { animation: door-cheer 0.9s ease-out 2; }
+  @keyframes door-cheer {
+    0%   { box-shadow: 0 0 0 0 rgba(140, 230, 120, 0.9); scale: 1.01; }
+    30%  { scale: 1.07; }
+    100% { box-shadow: 0 0 0 calc(18 * var(--u)) rgba(140, 230, 120, 0); scale: 1.01; }
+  }
+}
+
+/* ----- the talking snowman (src/scripts/alive.ts picks his lines) -----
+   A bubble above his head, like the landing page's, with its tail pointing
+   down at him. It pops in, stays a while, then pops away. His picture
+   reaches 146 above the card, but his head starts lower (the picture has
+   room above it, and he leans), so the bubble sits 136 up: the tail's tip
+   just above his head. (When he hops, he goes behind it.) */
+.snowman { cursor: pointer; }   /* click him: he hops and says something */
+.snowman-bubble {
+  position: absolute;
+  z-index: 11;                                 /* over the snowman */
+  left: 0;
+  bottom: calc(100% + 136 * var(--u));         /* just above his head */
+  box-sizing: border-box;
+  width: max-content;
+  max-width: calc(230 * var(--u));             /* about the card's width */
+  padding: calc(7 * var(--u)) calc(11 * var(--u)) calc(8 * var(--u));
+  background: repeating-linear-gradient(45deg, #e8dcde 0 8px, #e1d3d5 8px 16px);
+  border: calc(2.5 * var(--u)) solid #c83f34;
+  border-radius: calc(12 * var(--u));
+  pointer-events: none;
+  opacity: 0;
+  scale: 0.8;
+  transform-origin: calc(44 * var(--u)) 100%;  /* grows out of the tail */
+  transition: opacity 0.4s ease, scale 0.4s ease-in;
+}
+.snowman-bubble.show {
+  opacity: 1;
+  scale: 1;
+  transition: opacity 0.4s ease, scale 0.6s cubic-bezier(0.34, 1.56, 0.64, 1);   /* a little pop */
+}
+.snowman-bubble p {
+  margin: 0;
+  font-family: 'Tarif', Georgia, serif;
+  font-size: calc(14 * var(--u));
+  font-style: italic;
+  font-weight: 700;
+  line-height: 1.25;
+  color: #c83f34;
+}
+/* the tail: a square turned 45deg, half of it sticking out of the bottom
+   edge, pointing down at his head (44 across from the card's left) */
+.snowman-bubble::after {
+  content: "";
+  position: absolute;
+  left: calc(38 * var(--u));
+  bottom: calc(-7 * var(--u));
+  width: calc(11 * var(--u));
+  height: calc(11 * var(--u));
+  background: #e5d8da;
+  border: solid #c83f34;
+  border-width: 0 calc(2.5 * var(--u)) calc(2.5 * var(--u)) 0;
+  rotate: 45deg;
+}
+@media (prefers-reduced-motion: reduce) {
+  .snowman-bubble, .snowman-bubble.show { scale: 1; transition: opacity 0.4s ease; }
+}
+
+/* ----- music notes drifting up from the player (src/scripts/alive.ts) ----- */
+.music-note {
+  position: fixed;
+  z-index: 8;                    /* over the round corner button (7) */
+  pointer-events: none;
+  font-family: Georgia, serif;
+  font-size: 22px;
+  line-height: 1;
+  color: #fbeedd;
+  text-shadow: 0 1px 0 #a10d15, 0 0 6px rgba(0, 0, 0, 0.25);
+}
+
+/* ----- the first load: the side columns are hidden until src/scripts/alive.ts
+   brings them in (while <html> has "logo-entering": see the logo above).
+   If the script never runs, they show after 3s anyway. */
+.logo-entering body:not(.platform-mission) :is(.progress-card, .dash-left .player, .menu, .events, .profile-wrap) {
+  animation: logo-wait 0s 3s backwards;
+}
+
+/* ----- snow falling behind everything (src/scripts/alive.ts draws it).
+   z-index -1: in front of the page's background, behind everything else */
+.platform-snow {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  pointer-events: none;
+}
+
+/* ----- the countdown's digits each drop into place when they change
+   (the script in src/pages/app/index.astro). In the last hour of a day it
+   turns gold and glows. */
+.countdown-digit { display: inline-block; }
+.calendar-countdown { transition: color 0.6s ease, text-shadow 0.6s ease; }
+.calendar-countdown.countdown-urgent {
+  color: #ffd77a;
+  text-shadow: 0 0 calc(14 * var(--u)) rgba(255, 190, 80, 0.6);
+}
+
+/* ----- confetti bursting out of a door you've just shipped ----- */
+.confetti {
+  position: fixed;
+  z-index: 20;
+  width: 9px;
+  height: 5px;
+  border-radius: 1px;
+  pointer-events: none;
+}
+.confetti-star {
+  width: 11px;
+  height: 11px;
+  border-radius: 0;
+  clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%);
+}

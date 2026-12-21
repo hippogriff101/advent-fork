@@ -1,15 +1,17 @@
 // Submitting a day's mission: checks everything, saves it, sends it to Ari.
 import { HACKATIME_MIN_MINUTES } from 'astro:env/server';
-import { and, count, eq, inArray, isNull, notInArray } from 'drizzle-orm';
+import { and, count, eq, inArray, isNull, ne, notInArray } from 'drizzle-orm';
 import { db, modelFiles, submissionDrafts, submissions, timeWaivers, users, type Mission, type Submission, type TimeWaiver, type User } from '../db';
 import { sendToAri, withdrawFromAri } from './ari';
 import { addressShared } from './hca';
 import { queueSubmissionMessage } from './slackMessages';
 import { kickQueue } from './slackQueue';
 import { formatDuration, HackatimeError, lapseProjects, listProjects, secondsBetween } from './hackatime';
+import { lapseApiEnabled, LapseError, timelapseOptions, type TimelapseOption } from './lapse';
 import { blocking, hardwareChecks, MAX_FEATURES, MIN_FEATURES, slackBotChecks } from './shipChecks';
 import { isSourceName, isStepName, MAX_MODEL_FILES, pickedFiles } from './modelFiles';
 import { acceptingSubmissions, localMidnight, missionWindow, MISSION_TIME_ZONE, submitsUntil, TRACKING_START_DATE } from './schedule';
+import { isLive } from './missions';
 import { deleteObject, isOurScreenshot } from './storage';
 import type { FeatureCheckResult, SubmissionDraftFields } from '../db/schema';
 
@@ -33,6 +35,73 @@ export async function findSubmission(userId: string, day: number): Promise<Submi
   return row ?? null;
 }
 
+/** The Hackatime projects this person has already sent with another day's
+ *  mission (any status: only "Undo ship" frees them, by deleting it), each
+ *  with the day it went with: picked themselves, or synced to Lapse
+ *  timelapses that were sent. A project counts for one mission only. */
+export async function usedProjects(userId: string, day: number): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ day: submissions.day, projects: submissions.hackatimeProjects, viaLapse: submissions.lapseHackatimeProjects })
+    .from(submissions)
+    .where(and(eq(submissions.userId, userId), ne(submissions.day, day)));
+  const used = new Map<string, number>();
+  for (const row of rows) for (const p of [...row.projects, ...row.viaLapse]) if (!used.has(p)) used.set(p, row.day);
+  return used;
+}
+
+/** The Lapse timelapses this person has already sent with another day's
+ *  mission, each with the day it went with: like a Hackatime project, a
+ *  timelapse counts for one mission only. */
+export async function usedTimelapses(userId: string, day: number): Promise<Map<string, number>> {
+  const rows = await db
+    .select({ day: submissions.day, timelapses: submissions.lapseTimelapses })
+    .from(submissions)
+    .where(and(eq(submissions.userId, userId), ne(submissions.day, day)));
+  const used = new Map<string, number>();
+  for (const row of rows) for (const t of row.timelapses) if (!used.has(t)) used.set(t, row.day);
+  return used;
+}
+
+/** The time each Hackatime project this person picked directly (not
+ *  through timelapses) with another day's mission was counted for: that
+ *  mission's window, through its grace. */
+async function pickedProjectWindows(userId: string, day: number): Promise<Map<string, { day: number; start: Date; end: Date }[]>> {
+  const rows = await db
+    .select({ day: submissions.day, projects: submissions.hackatimeProjects, start: submissions.windowStart, end: submissions.windowEnd })
+    .from(submissions)
+    .where(and(eq(submissions.userId, userId), ne(submissions.day, day)));
+  const windows = new Map<string, { day: number; start: Date; end: Date }[]>();
+  for (const row of rows) {
+    const counted = { day: row.day, start: row.start, end: submitsUntil({ start: row.start, end: row.end }) };
+    for (const p of row.projects) windows.set(p, [...(windows.get(p) ?? []), counted]);
+  }
+  return windows;
+}
+
+/** The timelapses this person can pick for a day's mission: every one
+ *  recorded since time tracking started (13 December, so one that crosses
+ *  midnight is fine), except ones already sent with another day's mission.
+ *  Lapse puts all of someone's timelapses into whichever Hackatime project
+ *  they choose, often the same one every day, so a timelapse whose project
+ *  went with another mission still counts, as long as that mission didn't
+ *  count it: its project was picked directly (Hackatime time in that
+ *  mission's window) and the timelapse could overlap that window. Newest
+ *  first. */
+export async function availableTimelapses(user: User, day: number, end: Date): Promise<TimelapseOption[]> {
+  const [timelapses, usedT, picked] = await Promise.all([
+    timelapseOptions(user, localMidnight(TRACKING_START_DATE, MISSION_TIME_ZONE), end),
+    usedTimelapses(user.id, day),
+    pickedProjectWindows(user.id, day),
+  ]);
+  // Lapse's createdAt may be when it started or when it stopped: take
+  // both, so the span is wide enough either way
+  const overlaps = (t: TimelapseOption, w: { start: Date; end: Date }) =>
+    t.createdAt.getTime() - t.seconds * 1000 < w.end.getTime() && t.createdAt.getTime() + t.seconds * 1000 > w.start.getTime();
+  return timelapses.filter(
+    (t) => !usedT.has(t.id) && !(t.hackatimeProject && picked.get(t.hackatimeProject)?.some((w) => overlaps(t, w))),
+  );
+}
+
 /** An admin's waiver for this person on this day, if there is one: of the
  *  time check, of the deadline (sending it after it closes), or both */
 export async function findTimeWaiver(userId: string, day: number): Promise<TimeWaiver | null> {
@@ -49,7 +118,7 @@ export async function findTimeWaiver(userId: string, day: number): Promise<TimeW
 export function canSubmit(user: User, mission: Mission, existing: Submission | null, waiver?: TimeWaiver | null): string | null {
   if (user.bannedAt) return "Your account can't submit missions. Ask in #advent if you think that's a mistake.";
   if (!user.slackId) return 'Your Hack Club account has no Slack ID linked, which submissions need.';
-  if (!mission.published) return 'This mission is closed.';
+  if (!isLive(mission)) return 'This mission is closed.';
   if (existing && existing.status !== 'changes') return "You've already sent this mission.";
   // after "changes", it can be sent again even once the day is over:
   // the time still has to come from the original 24 hours
@@ -66,7 +135,7 @@ export function canUndo(user: User, mission: Mission, existing: Submission | nul
   if (!existing) return "You haven't sent this mission.";
   if (user.bannedAt) return "Your account can't change submissions.";
   if (existing.status !== 'in_review') return 'This one has already been reviewed.';
-  if (!mission.published || !acceptingSubmissions(missionWindow(mission.date))) {
+  if (!isLive(mission) || !acceptingSubmissions(missionWindow(mission.date))) {
     return "This mission has closed, so it can't be taken back any more.";
   }
   return null;
@@ -95,6 +164,7 @@ export async function undoSubmission(user: User, mission: Mission, existing: Sub
       screenshotUrl: s.screenshotUrl,
       description: s.description,
       hackatimeProjects: s.hackatimeProjects,
+      lapseTimelapses: s.lapseTimelapses,
       guideFeedback: s.guideFeedback,
       twist: s.twist,
       guideTrack: s.guideTrack,
@@ -194,12 +264,15 @@ export type SubmitResult = { ok: true } | { ok: false; error: string; fromChecks
  *  else is the same (Lapse shows up in Hackatime as a project). Game dev
  *  missions (also ticked at /admin) want the playable link on itch.io.
  *  Hardware missions (ticked at /admin too) want only the GitHub repo and
- *  screenshot, no playable link, and their time has to be Lapse recordings. */
+ *  screenshot, no playable link, and their time has to be Lapse recordings:
+ *  with LAPSE_PROGRAM_KEY set, they pick their timelapses straight from
+ *  Lapse (lapseApi), otherwise Hackatime projects in the "Lapse" language. */
 export function formFor(mission: Pick<Mission, 'cad' | 'game' | 'hardware' | 'askTwist' | 'slackBot' | 'expertGuide'>) {
   return {
     playable: !mission.cad && !mission.hardware, // a live, deployed link
     itch: !mission.cad && !mission.hardware && mission.game, // ...and on game dev missions, the game's itch.io page
     lapse: !mission.cad && mission.hardware,     // the time: Lapse recordings only
+    lapseApi: !mission.cad && mission.hardware && lapseApiEnabled(),   // ...picked as timelapses from Lapse's API
     repo: !mission.cad,            // a GitHub repo with a README (CAD: a Printables link instead)
     github: !mission.cad,          // GitHub username required (not asked on CAD missions)
     models: mission.cad,           // CAD files, a STEP export among them
@@ -235,7 +308,12 @@ export async function submitMission(
     : [];
   const screenshotUrl = String(form.get('screenshotUrl') ?? '');
   const description = String(form.get('description') ?? '').trim();
-  const projects = [...new Set(form.getAll('hackatimeProjects').map(String).filter(Boolean))];
+  // hardware missions with the Lapse API: timelapses, unless they pressed
+  // "Choose by project" (Hackatime projects in the "Lapse" language, as
+  // without the API)
+  const asksTimelapses = asks.lapseApi && form.get('lapseMode') !== 'projects';
+  let projects = asksTimelapses ? [] : [...new Set(form.getAll('hackatimeProjects').map(String).filter(Boolean))];
+  const timelapseIds = asksTimelapses ? [...new Set(form.getAll('lapseTimelapses').map(String).filter(Boolean))].slice(0, 50) : [];
   const githubUsername = asks.github ? text(form, 'githubUsername', 39).replace(/^@/, '') : '';
   const guideFeedback = String(form.get('guideFeedback') ?? '').trim().slice(0, 2000) || null;
   const twist = asks.twist ? String(form.get('twist') ?? '').trim() : '';
@@ -349,7 +427,7 @@ export async function submitMission(
   const skipTime = Boolean(waiver?.skipTime);
 
   // time: Hackatime (Lapse recordings show up there as projects too)
-  if (!projects.length && !skipTime) {
+  if (!projects.length && !timelapseIds.length && !skipTime) {
     return { ok: false, error: asks.lapse ? 'Pick the Lapse recording(s) of your work.' : 'Pick the Hackatime project(s) you worked in.' };
   }
 
@@ -366,7 +444,39 @@ export async function submitMission(
   // the Hackatime check: those projects are theirs, with enough time today
   // (with a waiver and nothing picked, there's nothing to check)
   let seconds = 0;
-  if (projects.length) {
+  let lapseHackatimeProjects: string[] = [];
+  const end = now < submitsUntil(window) ? now : submitsUntil(window);
+  if (timelapseIds.length) {
+    // Lapse timelapses: theirs, recorded since tracking started, and not
+    // sent (themselves, or as time in their Hackatime project) with
+    // another mission;
+    // the time is their durations added up
+    const used = await usedTimelapses(user.id, mission.day);
+    const reused = timelapseIds.find((t) => used.has(t));
+    if (reused) {
+      return { ok: false, error: `You already sent one of those timelapses with day ${used.get(reused)}: pick ones you recorded for today's mission.` };
+    }
+    try {
+      const options = new Map((await availableTimelapses(user, mission.day, end)).map((t) => [t.id, t]));
+      const picked = timelapseIds.map((t) => options.get(t));
+      if (picked.some((t) => !t)) {
+        return { ok: false, error: "One of those timelapses can't be sent with this mission: it's from before 13 December, or its time already went with another day." };
+      }
+      // Ari gets this as program-added time (src/lib/ari.ts), not as
+      // Hackatime projects, so it isn't counted twice
+      seconds = picked.reduce((sum, t) => sum + t!.seconds, 0);
+      lapseHackatimeProjects = [...new Set(picked.map((t) => t!.hackatimeProject).filter((p): p is string => Boolean(p)))];
+    } catch (error) {
+      if (error instanceof LapseError) return { ok: false, error: error.message };
+      throw error;
+    }
+  } else if (projects.length) {
+    // each project goes with one mission only
+    const used = await usedProjects(user.id, mission.day);
+    const reused = projects.find((p) => used.has(p));
+    if (reused) {
+      return { ok: false, error: `You already sent "${reused}" with day ${used.get(reused)}: pick a project you started for today's mission.` };
+    }
     try {
       const known = new Set(await listProjects(user.slackId!));
       if (projects.some((p) => !known.has(p))) return { ok: false, error: "One of those isn't one of your Hackatime projects." };
@@ -377,7 +487,7 @@ export async function submitMission(
           return { ok: false, error: "Today's mission needs your time recorded with Lapse: pick only your Lapse recordings." };
         }
       }
-      seconds = await secondsBetween(user.slackId!, projects, window.start, now < submitsUntil(window) ? now : submitsUntil(window));
+      seconds = await secondsBetween(user.slackId!, projects, window.start, end);
     } catch (error) {
       if (error instanceof HackatimeError) return { ok: false, error: error.message };
       throw error;
@@ -387,7 +497,7 @@ export async function submitMission(
     return {
       ok: false,
       error: asks.lapse
-        ? `Lapse shows ${formatDuration(seconds)} recorded today: you need at least ${HACKATIME_MIN_MINUTES} minutes.`
+        ? `${asksTimelapses ? 'Those timelapses add up to' : 'Lapse shows'} ${formatDuration(seconds)}${asksTimelapses ? '' : ' recorded today'}: you need at least ${HACKATIME_MIN_MINUTES} minutes.`
         : `Hackatime shows ${formatDuration(seconds)} in those projects today: you need at least ${HACKATIME_MIN_MINUTES} minutes.`,
     };
   }
@@ -404,6 +514,8 @@ export async function submitMission(
     screenshotUrl,
     description,
     hackatimeProjects: projects,
+    lapseTimelapses: timelapseIds,
+    lapseHackatimeProjects,
     hackatimeSeconds: seconds,
     timeWaiver: skipTime ? waiver!.reason : null,
     guideFeedback,

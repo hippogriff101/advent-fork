@@ -134,6 +134,13 @@ export const missions = pgTable('missions', {
   slackBot: boolean('slack_bot').notNull().default(false),
   /** unpublished missions never open, even on their date */
   published: boolean('published').notNull().default(false),
+  /** on hold: a published mission that doesn't open, even once its time
+   *  comes, until an admin releases it (the hold button at
+   *  /admin/missions/N), for when it isn't ready on time */
+  held: boolean('held').notNull().default(false),
+  /** when its hold was last lifted, so a late release still gets its
+   *  Slack announcement */
+  releasedAt: timestamp('released_at', { withTimezone: true }),
   ...timestamps,
 });
 
@@ -167,6 +174,19 @@ export const submissions = pgTable(
     screenshotUrl: text('screenshot_url').notNull(),
     description: text('description').notNull(),
     hackatimeProjects: text('hackatime_projects')
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    /** hardware missions with LAPSE_PROGRAM_KEY set: the Lapse timelapses
+     *  picked (their IDs), whose durations are the time (src/lib/lapse.ts) */
+    lapseTimelapses: text('lapse_timelapses')
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    /** ...and the Hackatime projects Lapse synced those timelapses to, so
+     *  they can't be sent with another day's mission either (not sent to
+     *  Ari: the timelapses' time goes as program time) */
+    lapseHackatimeProjects: text('lapse_hackatime_projects')
       .array()
       .notNull()
       .default(sql`'{}'::text[]`),
@@ -243,6 +263,8 @@ export interface SubmissionDraftFields {
   screenshotUrl: string;
   description: string;
   hackatimeProjects: string[];
+  /** hardware missions: the Lapse timelapses picked */
+  lapseTimelapses?: string[];
   guideFeedback: string | null;
   twist: string | null;
   guideTrack?: string | null;
@@ -500,3 +522,22 @@ export const prizes = pgTable('prizes', {
 });
 
 export type Prize = typeof prizes.$inferSelect;
+
+/**
+ * What was last sent to Airtable for each person's day (each mission has its own table)
+ * (src/lib/airtable.ts), so only changed submissions are sent again and a
+ * screenshot is attached once rather than on every sync.
+ */
+export const airtableSubmissions = pgTable('airtable_submissions', {
+  /** "<user id>:<day>", the record's Submission Key in Airtable */
+  key: text('key').primaryKey(),
+  /** the day's table it's in (one table per mission) */
+  tableId: text('table_id'),
+  /** Airtable's record ID */
+  recordId: text('record_id').notNull(),
+  /** a hash of the fields last sent ('withdrawn' once marked Withdrawn) */
+  hash: text('hash').notNull(),
+  /** the screenshot address last attached */
+  screenshotUrl: text('screenshot_url'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});

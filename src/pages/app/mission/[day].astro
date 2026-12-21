@@ -10,8 +10,9 @@
 // becomes a bar across the top with a dropdown: see platform.css.
 import { eq } from 'drizzle-orm';
 import Platform from '../../../layouts/Platform.astro';
+import MissionPreview from '../../../components/MissionPreview.astro';
 import { db, missions } from '../../../db';
-import { guideSections, renderGuide } from '../../../lib/missions';
+import { guideSections, isLive, previewMission, renderGuide } from '../../../lib/missions';
 import { acceptingSubmissions, hasExtraGrace, missionWindow, windowState } from '../../../lib/schedule';
 import { canSubmit, findSubmission, findTimeWaiver } from '../../../lib/submissions';
 
@@ -21,13 +22,15 @@ const user = Astro.locals.user!;
 const day = Number(Astro.params.day);
 const [mission] = Number.isInteger(day) ? await db.select().from(missions).where(eq(missions.day, day)).limit(1) : [];
 if (!mission) return Astro.redirect('/app/');
+// an admin's unsaved changes, shown beside the editor (src/lib/missions.ts)
+const preview = await previewMission(Astro, mission);
 
 const window = missionWindow(mission.date);
 const state = windowState(window);
 const submission = await findSubmission(user.id, day);
 // missions stay hidden until they open (admins can always look), and
 // people who sent a project can come back to it
-if (!Astro.locals.isAdmin && !submission && (!mission.published || state === 'upcoming')) {
+if (!Astro.locals.isAdmin && !submission && (!isLive(mission) || state === 'upcoming')) {
   return Astro.redirect('/app/');
 }
 
@@ -55,8 +58,16 @@ const imageUrl = expertOr(mission.expertImageUrl, mission.imageUrl);
 // is only for someone already on the submit page)
 // (an admin's "late" waiver keeps them on for that person after it closes)
 const waiver = await findTimeWaiver(user.id, day);
-const submitOpen = ((state !== 'closed' || hasExtraGrace(window) || !!waiver?.late) && !canSubmit(user, mission, submission, waiver)) || !!submission;
+const cantSubmit = canSubmit(user, mission, submission, waiver);
+const submitOpen = ((state !== 'closed' || hasExtraGrace(window) || !!waiver?.late) && !cantSubmit) || !!submission;
 const submitHref = `/app/mission/${day}/submit`;
+// the greyed-out button says why: closed (or, for admins looking early,
+// not open yet), or "Can't submit" with the reason when you hover it
+// (no Slack ID, a banned account)
+const closedLabel =
+  state === 'upcoming' ? 'Not open yet'
+  : state === 'closed' || !isLive(mission) || cantSubmit === 'This mission is closed.' ? 'Submissions closed'
+  : "Can't submit";
 
 // next to the day: "Shipped!" once you've sent your project; otherwise a
 // countdown to when shipping closes (or opens, for admins looking early),
@@ -77,6 +88,7 @@ const author = mission.authorName.replace(/^@/, '').trim();
 const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/users/${mission.authorSlackId.trim()}/r` : null;
 ---
 <Platform title={`Day ${day}`} mission>
+  {preview && <MissionPreview />}
   <!-- past days: a banner right across the top of the screen -->
   {state === 'closed' && (
     <p class="closed-banner">
@@ -128,10 +140,13 @@ const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/us
         ) : (
           <span class="mission-time">{shipped ? 'Shipped!' : hasExtraGrace(window) && acceptingSubmissions(window) ? 'EXTENDED FOR ONE HOUR' : 'Shipping closed'}</span>
         )}
-        {!mission.published && <span class="mission-note">Not published yet: only admins can see this</span>}
+        {!mission.published ? <span class="mission-note">Not published yet: only admins can see this</span>
+          : mission.held && <span class="mission-note">On hold: only admins can see this until it's released</span>}
       </div>
 
-      <div class="mission-card">
+      <!-- today's mission (shipping open right now): a candy-cane border, with
+           "Today's mission" on its bottom edge (platform.css, .mission-card-today) -->
+      <div class={`mission-card${state === 'open' ? ' mission-card-today' : ''}`}>
         <div class="mission-top">
           <div class="mission-intro">
             <h1>{mission.title}</h1>
@@ -160,9 +175,11 @@ const authorPhoto = mission.authorSlackId.trim() ? `https://cachet.dunkirk.sh/us
         <div class="mission-actions">
           {sections.length > 0 && <a class="mission-button" href="#guide-1" data-go="1">Start the Guide -&gt;</a>}
           {submitOpen ? (
-            <a class="mission-button outline" href={submitHref} data-cover>{submission ? 'Your project' : 'Submit'}</a>
+            // with no guide, Submit is the only button: the big striped one
+            // (dashed, its red text was lost on the red stripes)
+            <a class:list={['mission-button', { outline: sections.length > 0 }]} href={submitHref} data-cover>{submission ? 'Your project' : 'Submit'}</a>
           ) : (
-            <span class="mission-button outline" aria-disabled="true">Submit</span>
+            <span class="mission-button outline" aria-disabled="true" title={cantSubmit ?? undefined}>{closedLabel}</span>
           )}
         </div>
       </div>
